@@ -1,0 +1,176 @@
+{
+  "manifestVersion": 2,
+  "id": "bilingual-chat",
+  "name": "双语 Agent 助手 (Bilingual Chat)",
+  "version": "0.1.0",
+  "description": "在侧边栏输入源语言，经 Qwen-MT 自动译为纯英文发送给原生 Chat 模型；自动读取模型英文回复译回源语言并持久化保存历史记录。",
+  "author": {
+    "name": "whzlatan",
+    "url": "https://github.com/whzlatan"
+  },
+  "repository": "https://github.com/whzlatan/orca-bilingual-chat",
+  "homepage": "https://github.com/whzlatan/orca-bilingual-chat#readme",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "bilingual-chat",
+        "title": "双语对话 (Bilingual Chat)",
+        "icon": "globe",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "bilingual.openPanel",
+        "title": "双语对话：打开侧边栏 (Open Bilingual Chat)",
+        "when": "global"
+      },
+      {
+        "id": "bilingual.syncNow",
+        "title": "双语对话：立即同步并翻译最新模型回复",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "bilingual.openPanel",
+        "key": "Mod+Shift+Y",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bilingual-status",
+        "text": "中⇄EN",
+        "icon": "globe",
+        "tone": "accent",
+        "tooltip": "双语 Agent 对话助手 (Ctrl+Shift+Y)",
+        "command": "bilingual.openPanel"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.prompt.before",
+        "onError": "deny"
+      }
+    ],
+    "settings": [
+      {
+        "key": "baseUrl",
+        "title": "Qwen-MT OpenAI 兼容接口地址",
+        "description": "阿里云百炼 OpenAI 兼容 Base URL（默认通用端点；若使用业务空间专属 Key 可填专属端点或从 CSV 显式导入，不含 /chat/completions）",
+        "type": "string",
+        "default": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "placeholder": "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      },
+      {
+        "key": "model",
+        "title": "翻译模型 (Qwen-MT)",
+        "description": "qwen-mt-flash 兼顾速度与质量（推荐），qwen-mt-plus 质量最高，qwen-mt-lite 延迟最低",
+        "type": "string",
+        "default": "qwen-mt-flash",
+        "enum": [
+          "qwen-mt-flash",
+          "qwen-mt-plus",
+          "qwen-mt-lite"
+        ],
+        "enumLabels": [
+          "qwen-mt-flash（推荐：快速高质量）",
+          "qwen-mt-plus（最高专业质量）",
+          "qwen-mt-lite（极速低延迟）"
+        ]
+      },
+      {
+        "key": "sourceLang",
+        "title": "你的源语言 (Source Language)",
+        "description": "你在侧边栏输入以及阅读译文所使用的母语",
+        "type": "string",
+        "default": "Chinese",
+        "enum": [
+          "Chinese",
+          "Traditional Chinese",
+          "Japanese",
+          "Korean",
+          "French",
+          "German",
+          "Spanish",
+          "Russian"
+        ],
+        "enumLabels": [
+          "简体中文 (Chinese)",
+          "繁體中文 (Traditional Chinese)",
+          "日本語 (Japanese)",
+          "한국어 (Korean)",
+          "Français (French)",
+          "Deutsch (German)",
+          "Español (Spanish)",
+          "Русский (Russian)"
+        ]
+      },
+      {
+        "key": "defaultAgent",
+        "title": "新建对话默认 Agent",
+        "description": "在侧边栏选择“新建原生 Chat”时默认启动的智能体",
+        "type": "string",
+        "default": "claude",
+        "enum": [
+          "claude",
+          "antigravity",
+          "codex"
+        ],
+        "enumLabels": [
+          "Claude Code",
+          "Antigravity",
+          "Codex"
+        ]
+      },
+      {
+        "key": "csvKeyPath",
+        "title": "API Key CSV 导入路径（可选）",
+        "description": "本地百炼 API Key CSV 文件路径；默认留空，仅在点击“从 CSV 导入密钥”时显式读取 apiKey 与 openAiCompatible 地址",
+        "type": "string",
+        "default": "",
+        "placeholder": "可选：本地 API Key CSV 文件路径"
+      },
+      {
+        "key": "translateOrchestrationHook",
+        "title": "自动拦截并翻译跨 Agent 调度消息",
+        "description": "当 Orca 派发含非英文字符的跨 Agent 提示词时，自动通过 Qwen-MT 译为英文；若翻译失败或超时则拒绝放行以防泄露源语言",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ]
+}
