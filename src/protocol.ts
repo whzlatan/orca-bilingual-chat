@@ -28,6 +28,12 @@ export type BilingualMessage = {
   /** Pure English text sent to or received from the agent model. */
   englishText: string
   createdAt: number
+  /** True when `sourceText` on wire is a safe prefix of an oversized stored message. */
+  sourceTruncated?: boolean
+  /** UTF-16 code-unit offset already loaded in `sourceText` when `sourceTruncated` is true. */
+  loadedSourceChars?: number
+  /** Total UTF-16 code-unit length of the lossless `sourceText` stored on disk. */
+  totalSourceChars?: number
 }
 
 export type SessionSummary = {
@@ -138,6 +144,23 @@ declare module 'orca' {
       }
       output: {
         conversation: ConversationRecord | null
+      }
+    }
+    /** Streams lossless UTF-8 chunks of an oversized stored message so >256 KiB / >1 MiB messages render in full. */
+    'bilingual.getMessageChunk': {
+      input: {
+        sessionId: string
+        messageId: string
+        field?: 'sourceText' | 'englishText'
+        offsetChars?: number
+        maxBytes?: number
+      }
+      output: {
+        found: boolean
+        chunk: string
+        nextOffsetChars: number
+        totalChars: number
+        done: boolean
       }
     }
     /** Refreshes open Orca sessions and focused workspace/tab, optionally syncing one session. */

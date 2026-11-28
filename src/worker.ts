@@ -37,6 +37,7 @@ import {
 
 const STORAGE_CONVERSATIONS_KEY = 'bilingualConversationsV1'
 const STORAGE_OVERFLOW_PREFIX = 'bilingualConvOverflowV1:'
+const STORAGE_INDEX_SHARD_PREFIX = 'bilingualConvIndexShardV2:'
 const SECRET_API_KEY = 'dashscopeApiKey'
 const STATUS_BAR_ID = 'bilingual-status'
 
@@ -45,14 +46,19 @@ export const DEFAULT_CSV_PATH = ''
 
 const MAX_WINDOW_TOKENS = 120
 const MAX_POLL_RETRIES = 3
+const POST_IDLE_GRACE_POLLS = 2
 
-// Strict IPC & storage byte budgets (Orca caps `panels.post` at 256 KiB and `plugin.request` at 1 MiB)
-export const MAX_PANEL_POST_BYTES = 200 * 1024
-const MAX_UPDATED_CONV_POST_BYTES = 92 * 1024
+// Strict IPC & storage byte budgets (Orca caps `storage.set` & `panels.post` at 262,144 B and `plugin.request` at 1,048,576 B)
+const HOST_STORAGE_VALUE_HARD_LIMIT = 262_144
+export const MAX_PANEL_POST_BYTES = 210 * 1024
+const MAX_UPDATED_CONV_POST_BYTES = 96 * 1024
 export const MAX_PANEL_REQUEST_BYTES = 750 * 1024
 const MAX_CONV_PAGE_BYTES = 450 * 1024
-const MAX_STORAGE_INLINE_CONV_BYTES = 192 * 1024
-const MAX_STORAGE_OVERFLOW_PAGE_BYTES = 180 * 1024
+const MAX_MESSAGE_CHUNK_BYTES = 560 * 1024
+const MAX_STORAGE_SINGLE_VALUE_BYTES = 204 * 1024
+const MAX_STORAGE_PART_TEXT_BYTES = 176 * 1024
+const MAX_STORAGE_INLINE_CONV_BYTES = 36 * 1024
+const MAX_STORAGE_ROOT_INLINE_BUDGET_BYTES = 160 * 1024
 
 export type WorkerDeps = {
   cli?: OrcaCliAdapter
@@ -101,10 +107,12 @@ export function findSuffixPrefixOverlap(prev: readonly string[], curr: readonly 
   return 0
 }
 
-/** Extracts UUID from `structured-agent-session-<uuid>:<tabId>` pane keys. */
+/** Extracts UUID from `structured-agent-session-<uuid>[:<tabId>]` pane keys. */
 function extractOrcaSessionIdFromPaneKey(paneKey?: string): string | null {
   if (!paneKey) return null
-  const m = /^structured-agent-session-([0-9a-f]{8}-[0-9a-f-]{27}):/i.exec(paneKey.trim())
+  const m = /(?:^|:)structured-agent-session-([0-9a-f]{8}-[0-9a-f-]{27})(?::|$)/i.exec(
+    paneKey.trim()
+  )
   return m ? m[1] : null
 }
 
@@ -233,26 +241,104 @@ function makeConversationSummary(conv: ConversationRecord): ConversationSummary 
   })
 }
 
-function projectMessageForWire(msg: BilingualMessage, maxTextBytes: number): BilingualMessage {
-  // Panel renders `sourceText`; keep `englishText` compact on wire while storage retains 100% lossless text.
-  const compactEnglish =
-    msg.englishText.length > 512 ? `${msg.englishText.slice(0, 512)}…` : msg.englishText
-  const candidate: BilingualMessage = {
-    ...msg,
-    englishText: compactEnglish
+/**
+ * Slices the longest prefix of `text` starting at `startOffset` whose `JSON.stringify(slice)` UTF-8 byte
+ * length (quotes and escape sequences included) is `<= maxJsonUtf8Bytes`, without ever splitting a UTF-16 surrogate pair.
+ */
+export function takeMaxJsonUtf8Prefix(
+  text: string,
+  startOffset: number,
+  maxJsonUtf8Bytes: number
+): { slice: string; nextOffset: number } {
+  if (startOffset >= text.length) {
+    return { slice: '', nextOffset: text.length }
   }
-  if (utf8ByteLength(candidate) <= maxTextBytes) {
-    return candidate
+  const remaining = text.slice(startOffset)
+  if (Buffer.byteLength(JSON.stringify(remaining), 'utf8') <= maxJsonUtf8Bytes) {
+    return { slice: remaining, nextOffset: text.length }
   }
 
-  const notice =
-    '\n\n> *(此条超长消息完整内容已无损保存在本地存储，当前面板预览已按通道上限截断)*'
-  const targetChars = Math.max(256, Math.floor((maxTextBytes - 1024) / 3))
-  return {
-    ...msg,
-    englishText: '',
-    sourceText: `${msg.sourceText.slice(0, targetChars)}${notice}`
+  const isSurrogatePairAt = (idx: number): boolean => {
+    if (idx < 0 || idx + 1 >= text.length) return false
+    const hi = text.charCodeAt(idx)
+    const lo = text.charCodeAt(idx + 1)
+    return hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff
   }
+
+  let bestEnd = startOffset + (isSurrogatePairAt(startOffset) ? 2 : 1)
+  let lo = bestEnd - startOffset
+  let hi = Math.min(text.length - startOffset, Math.max(lo, maxJsonUtf8Bytes))
+
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    let candEnd = startOffset + mid
+    if (candEnd < text.length && isSurrogatePairAt(candEnd - 1)) {
+      candEnd -= 1
+    }
+    if (candEnd <= startOffset) {
+      lo = mid + 1
+      continue
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(text.slice(startOffset, candEnd)), 'utf8')
+    if (bytes <= maxJsonUtf8Bytes) {
+      if (candEnd > bestEnd) bestEnd = candEnd
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+
+  return {
+    slice: text.slice(startOffset, bestEnd),
+    nextOffset: bestEnd
+  }
+}
+
+function stripWireMessageFields(msg: BilingualMessage): BilingualMessage {
+  return {
+    id: msg.id,
+    role: msg.role,
+    sourceText: msg.sourceText,
+    englishText: msg.englishText,
+    createdAt: msg.createdAt
+  }
+}
+
+function projectMessageForWire(msg: BilingualMessage, maxTextBytes: number): BilingualMessage {
+  const clean = stripWireMessageFields(msg)
+  // Panel renders `sourceText`; keep `englishText` compact on wire while storage retains 100% lossless text.
+  const compactEnglish =
+    clean.englishText.length > 512 ? `${clean.englishText.slice(0, 512)}…` : clean.englishText
+  const withCompactEn: BilingualMessage = {
+    ...clean,
+    englishText: compactEnglish
+  }
+  if (utf8ByteLength(withCompactEn) <= maxTextBytes) {
+    return withCompactEn
+  }
+
+  const fullSourceOnly: BilingualMessage = {
+    ...clean,
+    englishText: ''
+  }
+  if (utf8ByteLength(fullSourceOnly) <= maxTextBytes) {
+    return fullSourceOnly
+  }
+
+  // Reserve envelope bytes for message metadata fields (`id`, `role`, `createdAt`, truncation counters)
+  const sliceBudget = Math.max(512, maxTextBytes - 380)
+  const { slice, nextOffset } = takeMaxJsonUtf8Prefix(clean.sourceText, 0, sliceBudget)
+  const truncated = nextOffset < clean.sourceText.length
+  return stripUndefined({
+    id: clean.id,
+    role: clean.role,
+    sourceText: slice,
+    englishText: '',
+    createdAt: clean.createdAt,
+    sourceTruncated: truncated ? true : undefined,
+    loadedSourceChars: truncated ? nextOffset : undefined,
+    totalSourceChars: truncated ? clean.sourceText.length : undefined
+  })
 }
 
 /**
@@ -274,10 +360,10 @@ export function sliceConversationWindow(
       ? Math.min(Math.max(0, options.beforeIndex), total)
       : total
   const maxMessages = options.maxMessages ?? 80
-  const perMessageCap = Math.max(8 * 1024, options.maxBytes - 4096)
+  const perMessageCap = Math.max(4 * 1024, options.maxBytes - 3072)
 
   const selectedReversed: BilingualMessage[] = []
-  let usedBytes = 1024 // envelope overhead
+  let usedBytes = 1536 // conversation envelope overhead
 
   for (let i = endIndex - 1; i >= 0 && selectedReversed.length < maxMessages; i--) {
     const projected = projectMessageForWire(fullMessages[i], perMessageCap)
@@ -309,28 +395,153 @@ export function sliceConversationWindow(
   })
 }
 
-function partitionMessagesByBytes(
+type StoredMessagePart = {
+  __partOf: string
+  partIndex: number
+  totalParts: number
+  role: 'user' | 'assistant'
+  createdAt: number
+  sourcePart: string
+  englishPart: string
+}
+
+type StoredPageEntry = BilingualMessage | StoredMessagePart
+
+type ShardedConversationsIndexV2 = {
+  __shardedIndexV2: true
+  indexShardKeys: string[]
+  inlineRecords: Record<string, ConversationRecord>
+}
+
+function isStoredMessagePart(item: unknown): item is StoredMessagePart {
+  return Boolean(
+    item &&
+      typeof item === 'object' &&
+      '__partOf' in item &&
+      typeof (item as StoredMessagePart).__partOf === 'string'
+  )
+}
+
+function splitStringForStorage(text: string, maxJsonBytes: number): string[] {
+  if (!text) return []
+  const slices: string[] = []
+  let offset = 0
+  while (offset < text.length) {
+    const { slice, nextOffset } = takeMaxJsonUtf8Prefix(text, offset, maxJsonBytes)
+    slices.push(slice)
+    offset = nextOffset > offset ? nextOffset : offset + 1
+  }
+  return slices
+}
+
+function expandMessageToStorageEntries(
+  rawMsg: BilingualMessage,
+  maxPageBytes: number
+): StoredPageEntry[] {
+  const msg = stripWireMessageFields(rawMsg)
+  if (utf8ByteLength(msg) + 4 <= maxPageBytes) {
+    return [msg]
+  }
+
+  const srcSlices = splitStringForStorage(msg.sourceText, MAX_STORAGE_PART_TEXT_BYTES)
+  const engSlices = splitStringForStorage(msg.englishText, MAX_STORAGE_PART_TEXT_BYTES)
+  const rawPairs: { sourcePart: string; englishPart: string }[] = []
+
+  for (const s of srcSlices) {
+    rawPairs.push({ sourcePart: s, englishPart: '' })
+  }
+  for (const e of engSlices) {
+    rawPairs.push({ sourcePart: '', englishPart: e })
+  }
+  if (rawPairs.length === 0) {
+    rawPairs.push({ sourcePart: '', englishPart: '' })
+  }
+
+  const totalParts = rawPairs.length
+  return rawPairs.map((pair, idx) => ({
+    __partOf: msg.id,
+    partIndex: idx,
+    totalParts,
+    role: msg.role,
+    createdAt: msg.createdAt,
+    sourcePart: pair.sourcePart,
+    englishPart: pair.englishPart
+  }))
+}
+
+function encodeMessagesToStoragePages(
   messages: readonly BilingualMessage[],
-  maxChunkBytes: number
-): BilingualMessage[][] {
+  maxPageBytes: number
+): StoredPageEntry[][] {
   if (messages.length === 0) return []
-  const pages: BilingualMessage[][] = []
-  let current: BilingualMessage[] = []
+  const flatEntries: StoredPageEntry[] = []
+  for (const msg of messages) {
+    flatEntries.push(...expandMessageToStorageEntries(msg, maxPageBytes))
+  }
+
+  const pages: StoredPageEntry[][] = []
+  let current: StoredPageEntry[] = []
   let currentBytes = 2
 
-  for (const msg of messages) {
-    const msgBytes = utf8ByteLength(msg) + 2
-    if (current.length > 0 && currentBytes + msgBytes > maxChunkBytes) {
+  for (const entry of flatEntries) {
+    const entryBytes = utf8ByteLength(entry) + 2
+    if (current.length > 0 && currentBytes + entryBytes > maxPageBytes) {
       pages.push(current)
-      current = [msg]
-      currentBytes = msgBytes + 2
+      current = [entry]
+      currentBytes = entryBytes + 2
     } else {
-      current.push(msg)
-      currentBytes += msgBytes
+      current.push(entry)
+      currentBytes += entryBytes
     }
   }
   if (current.length > 0) pages.push(current)
   return pages
+}
+
+function decodeStorageEntriesToMessages(entries: readonly unknown[]): BilingualMessage[] {
+  const messages: BilingualMessage[] = []
+  let pendingId: string | null = null
+  let pendingRole: 'user' | 'assistant' = 'assistant'
+  let pendingCreatedAt = 0
+  let pendingSource: string[] = []
+  let pendingEnglish: string[] = []
+
+  const flushPending = () => {
+    if (pendingId !== null) {
+      messages.push({
+        id: pendingId,
+        role: pendingRole,
+        sourceText: pendingSource.join(''),
+        englishText: pendingEnglish.join(''),
+        createdAt: pendingCreatedAt
+      })
+      pendingId = null
+      pendingSource = []
+      pendingEnglish = []
+    }
+  }
+
+  for (const raw of entries) {
+    if (!raw || typeof raw !== 'object') continue
+    if (isStoredMessagePart(raw)) {
+      if (pendingId !== null && (pendingId !== raw.__partOf || raw.partIndex === 0)) {
+        flushPending()
+      }
+      pendingId = raw.__partOf
+      pendingRole = raw.role
+      pendingCreatedAt = raw.createdAt
+      if (raw.sourcePart) pendingSource.push(raw.sourcePart)
+      if (raw.englishPart) pendingEnglish.push(raw.englishPart)
+      if (raw.partIndex + 1 >= raw.totalParts) {
+        flushPending()
+      }
+    } else if ('id' in raw && 'role' in raw && 'sourceText' in raw) {
+      flushPending()
+      messages.push(stripWireMessageFields(raw as BilingualMessage))
+    }
+  }
+  flushPending()
+  return messages
 }
 
 export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
@@ -355,9 +566,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
 
   let inMemoryApiKey: string | null = null
   let lastSecretWarning: string | undefined
-  let lastEventOrcaSessionId: string | null = null
+  let lastNativeFocusedSessionId: string | null = null
+  let lastBroadcastWorkspaceKey: string | null | undefined = undefined
   const knownSessionIds = new Set<string>()
   const activeWatchingSessions = new Set<string>()
+  const idleGracePolls = new Map<string, number>()
+  const prevUnreadBySession = new Map<string, boolean>()
+  const lastSyncedRemoteStamp = new Map<string, string>()
+  const retryExhaustedAtUpdatedAt = new Map<string, number>()
   const syncingLocks = new Set<string>()
   const sessionDeleteEpoch = new Map<string, number>()
   const deletedSessionBaselines = new Map<string, string[]>()
@@ -365,6 +581,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
     string,
     { attempts: number; nextRetryAt: number; lastError: string }
   >()
+  const pendingRetryChunkCache = new Map<string, Map<string, string>>()
 
   let storageChain: Promise<unknown> = Promise.resolve()
   let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -381,36 +598,70 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
     return next
   }
 
+  async function setStorageValueChecked(key: string, rawValue: unknown): Promise<void> {
+    const cleanValue = stripUndefined(rawValue)
+    const byteSize = utf8ByteLength(cleanValue)
+    if (byteSize > HOST_STORAGE_VALUE_HARD_LIMIT) {
+      throw new Error(
+        `Internal storage shard ${key} (${byteSize} bytes) exceeded ${HOST_STORAGE_VALUE_HARD_LIMIT} bytes`
+      )
+    }
+    await orca.storage.set(
+      key,
+      cleanValue as unknown as Parameters<typeof orca.storage.set>[1]
+    )
+  }
+
   /**
-   * Reads `bilingualConversationsV1` and seamlessly reassembles any overflow message pages,
-   * preserving 100% of existing and large multi-megabyte histories without loss.
+   * Reads `bilingualConversationsV1` (both v1 plain map and v2 sharded index) and seamlessly reassembles
+   * overflow message pages and oversized message parts with 100% lossless fidelity.
    */
   async function loadConversationsUnlocked(): Promise<Record<string, ConversationRecord>> {
     const raw = await orca.storage.get(STORAGE_CONVERSATIONS_KEY)
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return {}
     }
-    const inputMap = raw as unknown as Record<string, ConversationRecord>
+
+    let inputMap: Record<string, ConversationRecord> = {}
+    if ('__shardedIndexV2' in raw && (raw as unknown as ShardedConversationsIndexV2).__shardedIndexV2 === true) {
+      const sharded = raw as unknown as ShardedConversationsIndexV2
+      inputMap = { ...(sharded.inlineRecords ?? {}) }
+      if (Array.isArray(sharded.indexShardKeys) && sharded.indexShardKeys.length > 0) {
+        const shardValues = await Promise.all(
+          sharded.indexShardKeys.map((k) => orca.storage.get(k).catch(() => null))
+        )
+        for (const shard of shardValues) {
+          if (shard && typeof shard === 'object' && !Array.isArray(shard)) {
+            Object.assign(inputMap, shard as unknown as Record<string, ConversationRecord>)
+          }
+        }
+      }
+    } else {
+      inputMap = raw as unknown as Record<string, ConversationRecord>
+    }
+
     const outMap: Record<string, ConversationRecord> = {}
     let anyLegacyCleaned = false
 
     for (const [sid, rawConv] of Object.entries(inputMap)) {
       if (!rawConv || typeof rawConv !== 'object') continue
-      let fullMessages = Array.isArray(rawConv.messages) ? [...rawConv.messages] : []
+      const combinedEntries: unknown[] = []
 
       if (Array.isArray(rawConv.overflowPageKeys) && rawConv.overflowPageKeys.length > 0) {
         const pageValues = await Promise.all(
           rawConv.overflowPageKeys.map((key) => orca.storage.get(key).catch(() => null))
         )
-        const olderMessages: BilingualMessage[] = []
         for (const page of pageValues) {
           if (Array.isArray(page)) {
-            olderMessages.push(...(page as unknown as BilingualMessage[]))
+            combinedEntries.push(...page)
           }
         }
-        fullMessages = [...olderMessages, ...fullMessages]
+      }
+      if (Array.isArray(rawConv.messages)) {
+        combinedEntries.push(...rawConv.messages)
       }
 
+      const fullMessages = decodeStorageEntriesToMessages(combinedEntries)
       const hydrated: ConversationRecord = {
         ...rawConv,
         messages: fullMessages,
@@ -430,20 +681,40 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
   }
 
   /**
-   * Saves all conversations losslessly: normal-sized sessions stay inline in `bilingualConversationsV1`,
-   * while oversized sessions spill older message chunks into `bilingualConvOverflowV1:<sid>:<idx>`.
+   * Saves all conversations losslessly while guaranteeing EVERY `orca.storage.set` value stays strictly
+   * under 262,144 UTF-8 JSON bytes: oversized messages split into surrogate-safe `StoredMessagePart`s,
+   * conversations spill into `bilingualConvOverflowV1:<sid>:<idx>`, and large session indexes shard into
+   * `bilingualConvIndexShardV2:<idx>`.
    */
   async function saveConversationsUnlocked(
     map: Record<string, ConversationRecord>
   ): Promise<void> {
     const existingKeys = await orca.storage.keys().catch(() => [] as string[])
-    const desiredOverflowKeys = new Set<string>()
+    const desiredManagedKeys = new Set<string>()
     const rootOut: Record<string, ConversationRecord> = {}
 
-    for (const [sid, conv] of Object.entries(map)) {
-      const fullMessages = conv.messages ?? []
-      const cleanRecord: ConversationRecord = {
+    const orderedEntries = Object.entries(map).sort(
+      ([, a], [, b]) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+    )
+    let usedInlineRootBytes = 64
+
+    for (const [sid, conv] of orderedEntries) {
+      const fullMessages = (conv.messages ?? []).map(stripWireMessageFields)
+      const cleanBase: ConversationRecord = {
         ...conv,
+        title: (conv.title || `Session ${sid.slice(0, 8)}`).slice(0, 512),
+        seenAssistantHashes: conv.seenAssistantHashes
+          ? conv.seenAssistantHashes.slice(-120)
+          : undefined,
+        syncCursor: conv.syncCursor
+          ? {
+              windowTokens: conv.syncCursor.windowTokens.slice(-MAX_WINDOW_TOKENS),
+              pendingNewUserTurn: conv.syncCursor.pendingNewUserTurn,
+              preSendTokens: conv.syncCursor.preSendTokens
+                ? conv.syncCursor.preSendTokens.slice(-MAX_WINDOW_TOKENS)
+                : undefined
+            }
+          : undefined,
         messages: fullMessages,
         totalMessageCount: fullMessages.length,
         windowStartIndex: undefined,
@@ -451,41 +722,87 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
         overflowPageKeys: undefined
       }
 
-      if (utf8ByteLength(cleanRecord) <= MAX_STORAGE_INLINE_CONV_BYTES) {
-        rootOut[sid] = cleanRecord
+      const inlineBytes = utf8ByteLength(cleanBase) + sid.length + 6
+      if (
+        inlineBytes <= MAX_STORAGE_INLINE_CONV_BYTES &&
+        usedInlineRootBytes + inlineBytes <= MAX_STORAGE_ROOT_INLINE_BUDGET_BYTES
+      ) {
+        rootOut[sid] = cleanBase
+        usedInlineRootBytes += inlineBytes
       } else {
-        const pages = partitionMessagesByBytes(fullMessages, MAX_STORAGE_OVERFLOW_PAGE_BYTES)
-        const tailMessages = pages.length > 0 ? pages[pages.length - 1] : []
-        const olderPages = pages.slice(0, -1)
+        const pages = encodeMessagesToStoragePages(fullMessages, MAX_STORAGE_SINGLE_VALUE_BYTES)
         const pageKeys: string[] = []
-
-        for (let idx = 0; idx < olderPages.length; idx++) {
+        for (let idx = 0; idx < pages.length; idx++) {
           const pageKey = `${STORAGE_OVERFLOW_PREFIX}${sid}:${idx}`
           pageKeys.push(pageKey)
-          desiredOverflowKeys.add(pageKey)
-          await orca.storage.set(
-            pageKey,
-            stripUndefined(olderPages[idx]) as unknown as Parameters<typeof orca.storage.set>[1]
-          )
+          desiredManagedKeys.add(pageKey)
+          await setStorageValueChecked(pageKey, pages[idx])
         }
 
-        rootOut[sid] = {
-          ...cleanRecord,
-          messages: tailMessages,
+        const headerRecord: ConversationRecord = {
+          ...cleanBase,
+          messages: [],
           totalMessageCount: fullMessages.length,
           overflowPageKeys: pageKeys.length > 0 ? pageKeys : undefined
         }
+        rootOut[sid] = headerRecord
+        usedInlineRootBytes += utf8ByteLength(headerRecord) + sid.length + 6
       }
     }
 
-    await orca.storage.set(
-      STORAGE_CONVERSATIONS_KEY,
-      stripUndefined(rootOut) as unknown as Parameters<typeof orca.storage.set>[1]
-    )
+    const cleanRootOut = stripUndefined(rootOut)
+    if (utf8ByteLength(cleanRootOut) <= MAX_STORAGE_SINGLE_VALUE_BYTES) {
+      await setStorageValueChecked(STORAGE_CONVERSATIONS_KEY, cleanRootOut)
+    } else {
+      const inlineRecords: Record<string, ConversationRecord> = {}
+      const shards: Record<string, ConversationRecord>[] = []
+      let currentShard: Record<string, ConversationRecord> = {}
+      let currentShardBytes = 2
+      let inlineBytes = 128
 
-    // Clean up obsolete overflow keys (including deleted conversations or compacted pages)
+      for (const [sid, rec] of Object.entries(cleanRootOut)) {
+        const entryBytes = utf8ByteLength(rec) + sid.length + 6
+        if (inlineBytes + entryBytes <= 120 * 1024 && shards.length === 0) {
+          inlineRecords[sid] = rec
+          inlineBytes += entryBytes
+        } else {
+          if (
+            Object.keys(currentShard).length > 0 &&
+            currentShardBytes + entryBytes > MAX_STORAGE_SINGLE_VALUE_BYTES
+          ) {
+            shards.push(currentShard)
+            currentShard = {}
+            currentShardBytes = 2
+          }
+          currentShard[sid] = rec
+          currentShardBytes += entryBytes
+        }
+      }
+      if (Object.keys(currentShard).length > 0) {
+        shards.push(currentShard)
+      }
+
+      const indexShardKeys: string[] = []
+      for (let idx = 0; idx < shards.length; idx++) {
+        const shardKey = `${STORAGE_INDEX_SHARD_PREFIX}${idx}`
+        indexShardKeys.push(shardKey)
+        desiredManagedKeys.add(shardKey)
+        await setStorageValueChecked(shardKey, shards[idx])
+      }
+
+      const rootEnvelope: ShardedConversationsIndexV2 = {
+        __shardedIndexV2: true,
+        indexShardKeys,
+        inlineRecords
+      }
+      await setStorageValueChecked(STORAGE_CONVERSATIONS_KEY, rootEnvelope)
+    }
+
+    // Clean up obsolete overflow or index-shard keys ONLY after root index write succeeded
     for (const key of existingKeys) {
-      if (key.startsWith(STORAGE_OVERFLOW_PREFIX) && !desiredOverflowKeys.has(key)) {
+      const isManaged =
+        key.startsWith(STORAGE_OVERFLOW_PREFIX) || key.startsWith(STORAGE_INDEX_SHARD_PREFIX)
+      if (isManaged && !desiredManagedKeys.has(key)) {
         await orca.storage.delete(key).catch(() => undefined)
       }
     }
@@ -533,7 +850,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
       delete candidate.conversations
     }
     if (utf8ByteLength(candidate) > MAX_PANEL_POST_BYTES && candidate.conversationSummaries) {
-      candidate.conversationSummaries = candidate.conversationSummaries.slice(0, 60)
+      candidate.conversationSummaries = candidate.conversationSummaries.slice(0, 50)
+    }
+    if (utf8ByteLength(candidate) > MAX_PANEL_POST_BYTES && candidate.conversationSummaries) {
+      delete candidate.conversationSummaries
+    }
+    if (utf8ByteLength(candidate) > MAX_PANEL_POST_BYTES && candidate.sessions) {
+      candidate.sessions = candidate.sessions.slice(0, 80)
     }
 
     orca.panels.post('bilingual.stateUpdated', stripUndefined(candidate))
@@ -612,12 +935,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
     }
   }
 
+  function watchSessionContinuously(sid: string): void {
+    if (!sid || sid === 'new' || disposed) return
+    activeWatchingSessions.add(sid)
+    idleGracePolls.set(sid, POST_IDLE_GRACE_POLLS)
+    ensurePollingLoop()
+  }
+
   async function resolveSessionsAndFocus(): Promise<{
     sessions: SessionSummary[]
     focusedWorkspaceKey: string | null
     focusedWorkspaceName: string | null
     focusedSessionId: string | null
     newlyCreatedSessionId: string | null
+    nativeReadTransitionSid: string | null
   }> {
     const [rawSessions, hostCtx, hostAgentsRes, activeWt] = await Promise.all([
       cli.listSessions().catch(() => [] as SessionSummary[]),
@@ -651,6 +982,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
       }
     })
 
+    // Detect when user clicks back onto a completed background native tab in Orca (`unread: true -> false`)
+    let nativeReadTransitionSid: string | null = null
+    if (activeWt?.unreadBySession) {
+      for (const [sid, isUnread] of Object.entries(activeWt.unreadBySession)) {
+        const wasUnread = prevUnreadBySession.get(sid)
+        if (wasUnread === true && isUnread === false) {
+          nativeReadTransitionSid = sid
+          lastNativeFocusedSessionId = sid
+        }
+        prevUnreadBySession.set(sid, isUnread)
+      }
+    }
+
     const hadBaseline = knownSessionIds.size > 0
     let newlyCreatedSessionId: string | null = null
     for (const s of sessions) {
@@ -662,26 +1006,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
       }
     }
 
-    const focusedWorkspaceSessions = sessions.filter((s) => s.isFocusedWorkspace)
-    let focusedSessionId: string | null = null
-
-    if (newlyCreatedSessionId) {
-      focusedSessionId = newlyCreatedSessionId
-    } else if (
-      lastEventOrcaSessionId &&
-      focusedWorkspaceSessions.some((s) => s.orcaSessionId === lastEventOrcaSessionId)
-    ) {
-      focusedSessionId = lastEventOrcaSessionId
-    } else {
-      const workingInFocus = focusedWorkspaceSessions.find((s) => s.state === 'working')
-      const newestChatInFocus = focusedWorkspaceSessions.find((s) => s.kind === 'chat')
-      focusedSessionId =
-        workingInFocus?.orcaSessionId ||
-        newestChatInFocus?.orcaSessionId ||
-        focusedWorkspaceSessions[0]?.orcaSessionId ||
-        null
-    }
-
     sessions.sort((a, b) => {
       if (a.isFocusedWorkspace !== b.isFocusedWorkspace) {
         return a.isFocusedWorkspace ? -1 : 1
@@ -689,12 +1013,43 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
       return b.updatedAt - a.updatedAt
     })
 
+    const focusedWorkspaceSessions = sessions.filter((s) => s.isFocusedWorkspace)
+    let focusedSessionId: string | null = null
+
+    if (newlyCreatedSessionId) {
+      focusedSessionId = newlyCreatedSessionId
+    } else if (
+      nativeReadTransitionSid &&
+      focusedWorkspaceSessions.some((s) => s.orcaSessionId === nativeReadTransitionSid)
+    ) {
+      focusedSessionId = nativeReadTransitionSid
+    } else if (
+      lastNativeFocusedSessionId &&
+      focusedWorkspaceSessions.some((s) => s.orcaSessionId === lastNativeFocusedSessionId)
+    ) {
+      focusedSessionId = lastNativeFocusedSessionId
+    } else {
+      // Unread native tabs completed in the background and cannot be the currently visible tab
+      const visibleCandidates = focusedWorkspaceSessions.filter(
+        (s) => activeWt?.unreadBySession?.[s.orcaSessionId] !== true
+      )
+      const pool = visibleCandidates.length > 0 ? visibleCandidates : focusedWorkspaceSessions
+      const workingInFocus = pool.find((s) => s.state === 'working')
+      const newestChatInFocus = pool.find((s) => s.kind === 'chat')
+      focusedSessionId =
+        workingInFocus?.orcaSessionId ||
+        newestChatInFocus?.orcaSessionId ||
+        pool[0]?.orcaSessionId ||
+        null
+    }
+
     return {
       sessions,
       focusedWorkspaceKey,
       focusedWorkspaceName,
       focusedSessionId,
-      newlyCreatedSessionId
+      newlyCreatedSessionId,
+      nativeReadTransitionSid
     }
   }
 
@@ -718,6 +1073,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
 
     if (isPermanentSessionGoneError(err)) {
       activeWatchingSessions.delete(sid)
+      idleGracePolls.delete(sid)
       pollRetryState.delete(sid)
       ensurePollingLoop()
       const focusState = await resolveSessionsAndFocus().catch(() => null)
@@ -750,11 +1106,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
       return
     }
 
-    // Bounded retries exhausted: stop watching and explicitly clear UI spinner + notify panel
+    // Bounded retries exhausted: stop watching until session updates or manual retry, and clear UI spinner
     activeWatchingSessions.delete(sid)
+    idleGracePolls.delete(sid)
     pollRetryState.delete(sid)
-    ensurePollingLoop()
     const focusState = await resolveSessionsAndFocus().catch(() => null)
+    const liveRow = focusState?.sessions.find((s) => s.orcaSessionId === sid)
+    retryExhaustedAtUpdatedAt.set(sid, liveRow?.updatedAt ?? Date.now())
+    ensurePollingLoop()
     const finalNotice: SyncErrorNotice = {
       sessionId: sid,
       message: `自动回译连续失败 ${attempts} 次，已停止后台轮询（可点击右上角下载图标手动重试）：${cleanMsg}`,
@@ -1019,6 +1378,24 @@ function findWindowOverlapWithWorkingTail(
         existingConv: initialConv
       })
 
+      let sessionChunkCache = pendingRetryChunkCache.get(sessionId)
+      if (!sessionChunkCache) {
+        sessionChunkCache = new Map<string, string>()
+        pendingRetryChunkCache.set(sessionId, sessionChunkCache)
+      }
+      const cachedPostFn: HttpPostJsonFn = async (url, headers, body, timeoutMs) => {
+        const cacheKey = createHash('sha1').update(`${url}\0${body}`).digest('hex')
+        const cached = sessionChunkCache!.get(cacheKey)
+        if (cached !== undefined) {
+          return { status: 200, text: cached }
+        }
+        const res = await postFn(url, headers, body, timeoutMs)
+        if (res.status >= 200 && res.status < 300 && sessionChunkCache!.size < 256) {
+          sessionChunkCache!.set(cacheKey, res.text)
+        }
+        return res
+      }
+
       const newlyTranslated: BilingualMessage[] = []
       for (const candidate of plan.candidates) {
         // Abort early if history was deleted mid-translation
@@ -1038,7 +1415,7 @@ function findWindowOverlapWithWorkingTail(
                 sourceLang: 'English',
                 targetLang: cfg.view.sourceLang
               },
-              postFn
+              cachedPostFn
             )
 
         newlyTranslated.push({
@@ -1134,10 +1511,25 @@ function findWindowOverlapWithWorkingTail(
           }
         }
 
-        // Only stop watching if remote is idle AND no concurrent user send just launched a new turn
-        if (!isWorking && !concurrentSendHappened && activeWatchingSessions.has(sessionId)) {
-          activeWatchingSessions.delete(sessionId)
-          ensurePollingLoop()
+        // Keep watching while remote is working OR while post-idle grace ticks remain (catches delayed transcript flushes after `done`)
+        if (activeWatchingSessions.has(sessionId)) {
+          if (isWorking || concurrentSendHappened) {
+            idleGracePolls.set(sessionId, POST_IDLE_GRACE_POLLS)
+          } else if (newlyTranslated.length > 0) {
+            // Reply has landed and been translated; clear active spinner while continuous session monitor keeps watching `updatedAt`
+            activeWatchingSessions.delete(sessionId)
+            idleGracePolls.delete(sessionId)
+            ensurePollingLoop()
+          } else {
+            const remaining = (idleGracePolls.get(sessionId) ?? POST_IDLE_GRACE_POLLS) - 1
+            if (remaining > 0) {
+              idleGracePolls.set(sessionId, remaining)
+            } else {
+              activeWatchingSessions.delete(sessionId)
+              idleGracePolls.delete(sessionId)
+              ensurePollingLoop()
+            }
+          }
         }
 
         if (mergedConv && (newlyTranslated.length > 0 || freshMap[sessionId])) {
@@ -1160,6 +1552,10 @@ function findWindowOverlapWithWorkingTail(
 
       const hadPriorRetryError = pollRetryState.has(sessionId)
       pollRetryState.delete(sessionId)
+      pendingRetryChunkCache.delete(sessionId)
+      if (liveRow) {
+        lastSyncedRemoteStamp.set(sessionId, `${sessionState}:${liveRow.updatedAt}`)
+      }
 
       postStateUpdatedSafe({
         conversations: commitResult.syncedCount > 0 ? commitResult.allConversations : undefined,
@@ -1189,24 +1585,78 @@ function findWindowOverlapWithWorkingTail(
     }
   }
 
+  /**
+   * Continuously monitors all active/open sessions across tabs and workspaces so switching sessions
+   * never interrupts background listening or misses replies completed in background tabs.
+   */
+  async function monitorOpenSessionsInBackground(
+    sessions: readonly SessionSummary[]
+  ): Promise<void> {
+    if (disposed || sessions.length === 0) return
+    const storedMap = await withStorageLock(() => loadConversationsUnlocked()).catch(() => ({} as Record<string, ConversationRecord>))
+
+    for (const s of sessions) {
+      const sid = s.orcaSessionId
+      const exhaustedAt = retryExhaustedAtUpdatedAt.get(sid)
+      if (exhaustedAt !== undefined) {
+        if (s.state === 'working' || s.updatedAt > exhaustedAt) {
+          retryExhaustedAtUpdatedAt.delete(sid)
+        } else {
+          continue
+        }
+      }
+
+      const conv = storedMap[sid]
+      const isTracked = Boolean(conv)
+      if (s.state === 'working' && (isTracked || s.isFocusedWorkspace)) {
+        watchSessionContinuously(sid)
+        continue
+      }
+
+      if (isTracked) {
+        const stamp = `${s.state}:${s.updatedAt}`
+        const prevStamp = lastSyncedRemoteStamp.get(sid)
+        if (conv.syncCursor?.pendingNewUserTurn || prevStamp !== stamp) {
+          void syncOneSession(sid, s.environment).catch((err) => {
+            void handleBackgroundSyncFailure(sid, err)
+          })
+        }
+      }
+    }
+  }
+
   async function broadcastFocusAndNewTabs(): Promise<void> {
     if (disposed) return
     const focusState = await resolveSessionsAndFocus().catch(() => null)
     if (!focusState) return
 
+    void monitorOpenSessionsInBackground(focusState.sessions)
+
+    const wsChanged =
+      lastBroadcastWorkspaceKey !== undefined &&
+      focusState.focusedWorkspaceKey !== lastBroadcastWorkspaceKey
+    lastBroadcastWorkspaceKey = focusState.focusedWorkspaceKey
+
     const focusKey = `${focusState.focusedWorkspaceKey ?? ''}::${focusState.focusedSessionId ?? ''}`
     const newlySpawned = focusState.newlyCreatedSessionId
+    const nativeReadSid = focusState.nativeReadTransitionSid
+
+    const autoSwitchTarget =
+      newlySpawned ?? nativeReadSid ?? (wsChanged ? focusState.focusedSessionId : undefined)
 
     if (newlySpawned) {
-      lastEventOrcaSessionId = newlySpawned
-      activeWatchingSessions.add(newlySpawned)
-      ensurePollingLoop()
-      void syncOneSession(newlySpawned).catch((err) => {
-        void handleBackgroundSyncFailure(newlySpawned, err)
+      lastNativeFocusedSessionId = newlySpawned
+      watchSessionContinuously(newlySpawned)
+    }
+
+    if (autoSwitchTarget && autoSwitchTarget !== 'new') {
+      retryExhaustedAtUpdatedAt.delete(autoSwitchTarget)
+      void syncOneSession(autoSwitchTarget).catch((err) => {
+        void handleBackgroundSyncFailure(autoSwitchTarget, err)
       })
     }
 
-    if (focusKey !== lastBroadcastFocusKey || newlySpawned) {
+    if (focusKey !== lastBroadcastFocusKey || Boolean(autoSwitchTarget)) {
       lastBroadcastFocusKey = focusKey
       postStateUpdatedSafe({
         sessions: focusState.sessions,
@@ -1214,7 +1664,7 @@ function findWindowOverlapWithWorkingTail(
         focusedWorkspaceKey: focusState.focusedWorkspaceKey,
         focusedWorkspaceName: focusState.focusedWorkspaceName,
         focusedSessionId: focusState.focusedSessionId,
-        autoSwitchSessionId: newlySpawned ?? focusState.focusedSessionId
+        autoSwitchSessionId: autoSwitchTarget
       })
     }
   }
@@ -1280,21 +1730,21 @@ function findWindowOverlapWithWorkingTail(
     }
   })
 
-  // Listen to agent & workspace events
+  // Listen to agent & workspace events without stealing focus to background-completing tabs
   orca.events.on('agent.status.changed', async (payload) => {
     const orcaSid = extractOrcaSessionIdFromPaneKey(payload.paneKey)
-    if (orcaSid) {
-      lastEventOrcaSessionId = orcaSid
-      if (payload.state === 'working') {
-        activeWatchingSessions.add(orcaSid)
-        ensurePollingLoop()
-      }
+    if (orcaSid && payload.state === 'working') {
+      retryExhaustedAtUpdatedAt.delete(orcaSid)
+      watchSessionContinuously(orcaSid)
     }
     await broadcastFocusAndNewTabs()
     if (payload.state === 'waiting' || payload.state === 'done') {
       const targets = new Set<string>(activeWatchingSessions)
-      if (orcaSid && activeWatchingSessions.has(orcaSid)) {
-        targets.add(orcaSid)
+      if (orcaSid) {
+        const storedMap = await withStorageLock(() => loadConversationsUnlocked()).catch(() => ({}))
+        if (activeWatchingSessions.has(orcaSid) || Boolean(storedMap[orcaSid])) {
+          targets.add(orcaSid)
+        }
       }
       for (const sid of targets) {
         await syncOneSession(sid).catch((err) => {
@@ -1305,7 +1755,7 @@ function findWindowOverlapWithWorkingTail(
   })
 
   orca.events.on('workspace.changed', async () => {
-    lastEventOrcaSessionId = null
+    lastNativeFocusedSessionId = null
     await broadcastFocusAndNewTabs()
   })
 
@@ -1323,7 +1773,9 @@ function findWindowOverlapWithWorkingTail(
       withStorageLock(() => loadConversationsUnlocked()),
       getEffectiveConfig()
     ])
+    lastBroadcastWorkspaceKey = focusState.focusedWorkspaceKey
     lastBroadcastFocusKey = `${focusState.focusedWorkspaceKey ?? ''}::${focusState.focusedSessionId ?? ''}`
+    void monitorOpenSessionsInBackground(focusState.sessions)
 
     const summaries = buildSummaries(fullConversations)
     const windowedConversations: Record<string, ConversationRecord> = {}
@@ -1378,6 +1830,100 @@ function findWindowOverlapWithWorkingTail(
         maxMessages: 100
       })
     })
+  })
+
+  async function loadSingleConversationUnlocked(
+    targetSessionId: string
+  ): Promise<ConversationRecord | null> {
+    const raw = await orca.storage.get(STORAGE_CONVERSATIONS_KEY)
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return null
+    }
+
+    let rawConv: ConversationRecord | undefined
+    if (
+      '__shardedIndexV2' in raw &&
+      (raw as unknown as ShardedConversationsIndexV2).__shardedIndexV2 === true
+    ) {
+      const sharded = raw as unknown as ShardedConversationsIndexV2
+      if (
+        sharded.inlineRecords &&
+        Object.prototype.hasOwnProperty.call(sharded.inlineRecords, targetSessionId)
+      ) {
+        rawConv = sharded.inlineRecords[targetSessionId]
+      } else if (Array.isArray(sharded.indexShardKeys)) {
+        for (const shardKey of sharded.indexShardKeys) {
+          const shard = await orca.storage.get(shardKey).catch(() => null)
+          if (
+            shard &&
+            typeof shard === 'object' &&
+            !Array.isArray(shard) &&
+            Object.prototype.hasOwnProperty.call(shard, targetSessionId)
+          ) {
+            rawConv = (shard as unknown as Record<string, ConversationRecord>)[targetSessionId]
+            break
+          }
+        }
+      }
+    } else if (Object.prototype.hasOwnProperty.call(raw, targetSessionId)) {
+      rawConv = (raw as unknown as Record<string, ConversationRecord>)[targetSessionId]
+    }
+
+    if (!rawConv || typeof rawConv !== 'object') {
+      return null
+    }
+
+    const combinedEntries: unknown[] = []
+    if (Array.isArray(rawConv.overflowPageKeys) && rawConv.overflowPageKeys.length > 0) {
+      const pageValues = await Promise.all(
+        rawConv.overflowPageKeys.map((key) => orca.storage.get(key).catch(() => null))
+      )
+      for (const page of pageValues) {
+        if (Array.isArray(page)) {
+          combinedEntries.push(...page)
+        }
+      }
+    }
+    if (Array.isArray(rawConv.messages)) {
+      combinedEntries.push(...rawConv.messages)
+    }
+
+    const fullMessages = decodeStorageEntriesToMessages(combinedEntries)
+    return {
+      ...rawConv,
+      messages: fullMessages,
+      totalMessageCount: fullMessages.length,
+      windowStartIndex: 0,
+      hasEarlierMessages: false
+    }
+  }
+
+  orca.panels.handle('bilingual.getMessageChunk', async (input) => {
+    const fullConv = await withStorageLock(() => loadSingleConversationUnlocked(input.sessionId))
+    const msg = fullConv?.messages.find((m) => m.id === input.messageId)
+    if (!msg) {
+      return {
+        found: false,
+        chunk: '',
+        nextOffsetChars: 0,
+        totalChars: 0,
+        done: true
+      }
+    }
+    const fullText = input.field === 'englishText' ? msg.englishText : msg.sourceText
+    const startOffset = Math.min(Math.max(0, Math.floor(input.offsetChars ?? 0)), fullText.length)
+    const maxBytes = Math.min(
+      Math.max(input.maxBytes ?? MAX_MESSAGE_CHUNK_BYTES, 16 * 1024),
+      MAX_MESSAGE_CHUNK_BYTES
+    )
+    const { slice, nextOffset } = takeMaxJsonUtf8Prefix(fullText, startOffset, maxBytes)
+    return {
+      found: true,
+      chunk: slice,
+      nextOffsetChars: nextOffset,
+      totalChars: fullText.length,
+      done: nextOffset >= fullText.length
+    }
   })
 
   orca.panels.handle('bilingual.refreshSessions', async (input) => {
@@ -1459,9 +2005,10 @@ function findWindowOverlapWithWorkingTail(
     }
 
     const sendCompletedAt = Date.now()
-    lastEventOrcaSessionId = targetSessionId
+    lastNativeFocusedSessionId = targetSessionId
     knownSessionIds.add(targetSessionId)
     pollRetryState.delete(targetSessionId)
+    retryExhaustedAtUpdatedAt.delete(targetSessionId)
 
     const focusState = await resolveSessionsAndFocus()
     const liveRow = focusState.sessions.find((s) => s.orcaSessionId === targetSessionId)
@@ -1529,12 +2076,12 @@ function findWindowOverlapWithWorkingTail(
       }
     })
 
-    activeWatchingSessions.add(targetSessionId)
-    ensurePollingLoop()
+    watchSessionContinuously(targetSessionId)
 
     const windowedUpdated = sliceConversationWindow(updatedConv, {
-      maxBytes: MAX_CONV_PAGE_BYTES
+      maxBytes: 380 * 1024
     })
+    const wireUserMessage = projectMessageForWire(userMessage, 128 * 1024)
 
     postStateUpdatedSafe({
       conversations: allConversations,
@@ -1550,7 +2097,7 @@ function findWindowOverlapWithWorkingTail(
 
     return stripUndefined({
       sessionId: targetSessionId,
-      message: userMessage,
+      message: wireUserMessage,
       conversation: windowedUpdated,
       sessions: focusState.sessions
     })
@@ -1558,6 +2105,7 @@ function findWindowOverlapWithWorkingTail(
 
   orca.panels.handle('bilingual.syncSession', async ({ sessionId, environment }) => {
     pollRetryState.delete(sessionId)
+    retryExhaustedAtUpdatedAt.delete(sessionId)
     return await syncOneSession(sessionId, environment)
   })
 
@@ -1572,7 +2120,11 @@ function findWindowOverlapWithWorkingTail(
     const { summaries, allConversations } = await withStorageLock(async () => {
       sessionDeleteEpoch.set(sessionId, (sessionDeleteEpoch.get(sessionId) ?? 0) + 1)
       activeWatchingSessions.delete(sessionId)
+      idleGracePolls.delete(sessionId)
       pollRetryState.delete(sessionId)
+      pendingRetryChunkCache.delete(sessionId)
+      retryExhaustedAtUpdatedAt.delete(sessionId)
+      lastSyncedRemoteStamp.delete(sessionId)
       ensurePollingLoop()
 
       const conversations = await loadConversationsUnlocked()
@@ -1673,6 +2225,7 @@ function findWindowOverlapWithWorkingTail(
     }
 
     const finalCfg = await getEffectiveConfig()
+    pendingRetryChunkCache.clear()
     postStateUpdatedSafe({ config: finalCfg.view })
     return stripUndefined({ config: finalCfg.view, warning })
   })
@@ -1715,7 +2268,10 @@ function findWindowOverlapWithWorkingTail(
       focusPollTimer = null
     }
     activeWatchingSessions.clear()
+    idleGracePolls.clear()
     pollRetryState.clear()
+    pendingRetryChunkCache.clear()
+    retryExhaustedAtUpdatedAt.clear()
   }
 }
 

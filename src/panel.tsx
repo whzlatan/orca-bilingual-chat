@@ -27,7 +27,8 @@ import {
   Tabs,
   Text,
   Textarea,
-  type PanelContext
+  type PanelContext,
+  type ReadonlyAtom
 } from 'orca'
 import {
   stripUndefined,
@@ -63,6 +64,9 @@ const configAtom = atom<TranslatorConfigView | null>(null)
 const loadingInitialAtom = atom<boolean>(true)
 const sendingSessionIdsAtom = atom<string[]>([])
 const loadingPageSessionIdsAtom = atom<string[]>([])
+const loadingMessageKeysAtom = atom<string[]>([])
+const messageSectionIndexAtom = atom<Record<string, number>>({})
+const volatileDraftTickAtom = atom<number>(0)
 const syncingAtom = atom<boolean>(false)
 const errorBannerAtom = atom<string>('')
 const warningBannerAtom = atom<string>('')
@@ -75,23 +79,141 @@ const csvPathInputAtom = atom<string>('')
 const savingSettingsAtom = atom<boolean>(false)
 const testingApiAtom = atom<boolean>(false)
 
-const autoSyncedEmptySessions = new Set<string>()
+const inFlightAutoSyncSessionIds = new Set<string>()
+const autoHydratedMessageKeys = new Set<string>()
+const volatileLargeDrafts = new Map<string, string>()
+let panelVisibleAtomRef: ReadonlyAtom<boolean> | null = null
+let lastObservedPanelVisible = true
+
+const MAX_PERSISTED_WORKSPACE_DRAFT_BYTES = 196 * 1024
+// Orca declarative UI enforces maxDocumentLength = 65,536 per <Markdown> and maxTreeBytes = 524,288 per render
+const MAX_MARKDOWN_NODE_CHARS = 48_000
+const MAX_SINGLE_MESSAGE_RENDER_BYTES = 240 * 1024
+const MAX_TOTAL_TREE_MESSAGES_BYTES = 340 * 1024
+
+function estimateStringUtf8Bytes(s: string): number {
+  let bytes = 0
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4
+      i += 1
+    } else bytes += 3
+  }
+  return bytes
+}
+
+function estimateDraftMapBytes(map: Record<string, string>): number {
+  let total = 2
+  for (const [k, v] of Object.entries(map)) {
+    total += k.length + estimateStringUtf8Bytes(v) + 12
+  }
+  return total
+}
+
+/**
+ * Splits long Markdown text into `<= 48,000`-char chunks along newline boundaries (without splitting
+ * surrogate pairs) so a message >65,536 chars renders completely across stacked `<Markdown>` nodes.
+ */
+function splitMarkdownIntoSafeNodes(text: string, maxChars = MAX_MARKDOWN_NODE_CHARS): string[] {
+  if (!text) return ['']
+  if (text.length <= maxChars) return [text]
+  const out: string[] = []
+  let offset = 0
+  while (offset < text.length) {
+    if (text.length - offset <= maxChars) {
+      out.push(text.slice(offset))
+      break
+    }
+    let end = offset + maxChars
+    const doubleNl = text.lastIndexOf('\n\n', end)
+    if (doubleNl > offset + Math.floor(maxChars * 0.5)) {
+      end = doubleNl + 2
+    } else {
+      const singleNl = text.lastIndexOf('\n', end)
+      if (singleNl > offset + Math.floor(maxChars * 0.5)) {
+        end = singleNl + 1
+      }
+    }
+    if (
+      end < text.length &&
+      text.charCodeAt(end - 1) >= 0xd800 &&
+      text.charCodeAt(end - 1) <= 0xdbff &&
+      text.charCodeAt(end) >= 0xdc00 &&
+      text.charCodeAt(end) <= 0xdfff
+    ) {
+      end -= 1
+    }
+    out.push(text.slice(offset, end))
+    offset = end
+  }
+  return out
+}
+
+/**
+ * Splits ultra-large messages (>240 KiB UTF-8) into navigable sections so the total declarative panel tree
+ * always stays well under Orca's 512 KiB `maxTreeBytes` limit while every byte remains viewable in-panel.
+ */
+function splitMessageIntoRenderSections(
+  text: string,
+  maxSectionBytes = MAX_SINGLE_MESSAGE_RENDER_BYTES
+): string[] {
+  if (estimateStringUtf8Bytes(text) <= maxSectionBytes) {
+    return [text]
+  }
+  const approxCharsPerSection = Math.max(16_000, Math.floor(maxSectionBytes / 3))
+  return splitMarkdownIntoSafeNodes(text, approxCharsPerSection)
+}
 
 function getSessionDraft(sid: string): string {
+  read(volatileDraftTickAtom)
+  if (volatileLargeDrafts.has(sid)) {
+    return volatileLargeDrafts.get(sid) ?? ''
+  }
   return read(draftsBySessionAtom)[sid] ?? ''
 }
 
 function setSessionDraft(sid: string, value: string): void {
   const current = { ...read(draftsBySessionAtom) }
   if (!value) {
-    delete current[sid]
-  } else {
-    current[sid] = value
-    const keys = Object.keys(current)
-    if (keys.length > 60) {
-      delete current[keys[0]]
+    const hadVolatile = volatileLargeDrafts.delete(sid)
+    if (sid in current) {
+      delete current[sid]
+      set(draftsBySessionAtom, current)
+    } else if (hadVolatile) {
+      set(volatileDraftTickAtom, read(volatileDraftTickAtom) + 1)
     }
+    return
   }
+
+  volatileLargeDrafts.delete(sid)
+  current[sid] = value
+  const keys = Object.keys(current)
+  if (keys.length > 60) {
+    delete current[keys[0]]
+  }
+
+  while (
+    Object.keys(current).length > 1 &&
+    estimateDraftMapBytes(current) > MAX_PERSISTED_WORKSPACE_DRAFT_BYTES
+  ) {
+    const otherKey = Object.keys(current).find((k) => k !== sid)
+    if (!otherKey) break
+    volatileLargeDrafts.set(otherKey, current[otherKey])
+    delete current[otherKey]
+  }
+
+  if (estimateDraftMapBytes(current) > MAX_PERSISTED_WORKSPACE_DRAFT_BYTES) {
+    // Keep >196 KiB single draft lossless in panel memory without overflowing Orca's 256 KiB persisted atom cap
+    delete current[sid]
+    volatileLargeDrafts.set(sid, value)
+    set(draftsBySessionAtom, current)
+    set(volatileDraftTickAtom, read(volatileDraftTickAtom) + 1)
+    return
+  }
+
   set(draftsBySessionAtom, current)
 }
 
@@ -119,10 +241,39 @@ function upsertConversationSummary(conv: ConversationRecord): void {
   )
 }
 
+function mergeMessagePreservingHydrated(
+  existingById: Map<string, BilingualMessage>,
+  incomingMsg: BilingualMessage
+): BilingualMessage {
+  if (!incomingMsg.sourceTruncated) {
+    return incomingMsg
+  }
+  const prev = existingById.get(incomingMsg.id)
+  if (!prev) {
+    return incomingMsg
+  }
+  const prevLoaded = prev.sourceTruncated
+    ? (prev.loadedSourceChars ?? prev.sourceText.length)
+    : prev.sourceText.length
+  const incLoaded = incomingMsg.loadedSourceChars ?? incomingMsg.sourceText.length
+  if (!prev.sourceTruncated || prevLoaded > incLoaded) {
+    return prev
+  }
+  return incomingMsg
+}
+
 function mergeUpdatedWindow(existing: ConversationRecord | undefined, incoming: ConversationRecord): ConversationRecord {
   if (!existing || !existing.messages.length) {
     return incoming
   }
+  const existingById = new Map<string, BilingualMessage>()
+  for (const m of existing.messages) {
+    existingById.set(m.id, m)
+  }
+  const mergedIncomingMessages = incoming.messages.map((m) =>
+    mergeMessagePreservingHydrated(existingById, m)
+  )
+
   // If user already paged in earlier messages (`existing.windowStartIndex < incoming.windowStartIndex`), preserve them!
   const existingStart = existing.windowStartIndex ?? 0
   const incomingStart = incoming.windowStartIndex ?? 0
@@ -131,12 +282,97 @@ function mergeUpdatedWindow(existing: ConversationRecord | undefined, incoming: 
     const prefix = existing.messages.slice(0, keepCount)
     return {
       ...incoming,
-      messages: [...prefix, ...incoming.messages],
+      messages: [...prefix, ...mergedIncomingMessages],
       windowStartIndex: existingStart,
       hasEarlierMessages: existingStart > 0
     }
   }
-  return incoming
+  return {
+    ...incoming,
+    messages: mergedIncomingMessages
+  }
+}
+
+async function hydrateTruncatedMessage(
+  sid: string,
+  messageId: string,
+  maxChunks = 8
+): Promise<void> {
+  const opKey = `${sid}:${messageId}`
+  if (!sid || sid === 'new' || read(loadingMessageKeysAtom).includes(opKey)) return
+
+  set(loadingMessageKeysAtom, [...read(loadingMessageKeysAtom), opKey])
+  try {
+    for (let step = 0; step < maxChunks; step++) {
+      const conv = read(conversationsAtom)[sid]
+      const targetMsg = conv?.messages.find((m) => m.id === messageId)
+      if (!conv || !targetMsg || !targetMsg.sourceTruncated) break
+
+      const offset = targetMsg.loadedSourceChars ?? targetMsg.sourceText.length
+      const res = await plugin.request('bilingual.getMessageChunk', {
+        sessionId: sid,
+        messageId,
+        offsetChars: offset
+      })
+      if (!res.found) break
+
+      const latestConv = read(conversationsAtom)[sid]
+      if (!latestConv) break
+
+      const nextMessages = latestConv.messages.map((m) => {
+        if (m.id !== messageId) return m
+        const curOffset = m.loadedSourceChars ?? m.sourceText.length
+        if (!m.sourceTruncated || curOffset !== offset) return m
+        return {
+          ...m,
+          sourceText: `${m.sourceText}${res.chunk}`,
+          sourceTruncated: res.done ? undefined : true,
+          loadedSourceChars: res.done ? undefined : res.nextOffsetChars,
+          totalSourceChars: res.done ? undefined : res.totalChars
+        }
+      })
+
+      set(conversationsAtom, {
+        ...read(conversationsAtom),
+        [sid]: {
+          ...latestConv,
+          messages: nextMessages
+        }
+      })
+
+      if (res.done || res.nextOffsetChars <= offset) break
+    }
+  } catch (err) {
+    set(errorBannerAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(
+      loadingMessageKeysAtom,
+      read(loadingMessageKeysAtom).filter((k) => k !== opKey)
+    )
+  }
+}
+
+async function maybeAutoHydrateVisibleConversation(sid: string): Promise<void> {
+  if (!sid || sid === 'new') return
+  const conv = read(conversationsAtom)[sid]
+  if (!conv) return
+  const tasks: Promise<void>[] = []
+  for (const msg of conv.messages) {
+    if (!msg.sourceTruncated) continue
+    const opKey = `${sid}:${msg.id}`
+    // Automatically complete up to ~200k chars so 96 KiB - 500 KiB messages render in full seamlessly;
+    // even larger multi-megabyte messages still provide 1-click progressive loading & section paging.
+    if (
+      !autoHydratedMessageKeys.has(opKey) &&
+      (msg.totalSourceChars ?? 0) <= 200_000
+    ) {
+      autoHydratedMessageKeys.add(opKey)
+      tasks.push(hydrateTruncatedMessage(sid, msg.id, 4))
+    }
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks)
+  }
 }
 
 function syncSettingsInputs(cfg: TranslatorConfigView): void {
@@ -157,8 +393,9 @@ async function ensureConversationWindowLoaded(sid: string): Promise<void> {
     if (res.conversation) {
       set(conversationsAtom, {
         ...read(conversationsAtom),
-        [sid]: res.conversation
+        [sid]: mergeUpdatedWindow(read(conversationsAtom)[sid], res.conversation)
       })
+      await maybeAutoHydrateVisibleConversation(sid)
     }
   } catch (err) {
     set(errorBannerAtom, err instanceof Error ? err.message : String(err))
@@ -208,26 +445,36 @@ async function handleLoadEarlierMessages(sid: string): Promise<void> {
   }
 }
 
-/** Auto-translates the latest reply once when switching to a session (such as a Codex handoff) with no local history yet. */
-function maybeAutoSyncFirstView(sid: string): void {
-  if (!sid || sid === 'new' || autoSyncedEmptySessions.has(sid)) return
-  const conv = read(conversationsAtom)[sid]
-  const summary = read(conversationSummariesAtom).find((s) => s.sessionId === sid)
-  if ((conv && conv.messages.length > 0) || (summary && summary.messageCount > 0)) return
-  autoSyncedEmptySessions.add(sid)
+/**
+ * Automatically checks & back-translates any unseen completed replies when selecting, restoring,
+ * or remounting onto `sid`, without interrupting background monitoring of other active sessions
+ * and without ever altering `selectedSessionId` (zero focus hijacking).
+ */
+function triggerAutoSyncForSession(sid: string): void {
+  if (!sid || sid === 'new' || inFlightAutoSyncSessionIds.has(sid)) return
+  inFlightAutoSyncSessionIds.add(sid)
   const sess = read(sessionsAtom).find((s) => s.orcaSessionId === sid)
   void plugin
-    .request('bilingual.syncSession', stripUndefined({ sessionId: sid, environment: sess?.environment }))
+    .request(
+      'bilingual.syncSession',
+      stripUndefined({ sessionId: sid, environment: sess?.environment })
+    )
     .then((res) => {
       if (res.conversation) {
         set(conversationsAtom, {
           ...read(conversationsAtom),
-          [sid]: res.conversation
+          [sid]: mergeUpdatedWindow(read(conversationsAtom)[sid], res.conversation)
         })
         upsertConversationSummary(res.conversation)
+        if (read(selectedSessionId) === sid) {
+          void maybeAutoHydrateVisibleConversation(sid)
+        }
       }
     })
     .catch(() => undefined)
+    .finally(() => {
+      inFlightAutoSyncSessionIds.delete(sid)
+    })
 }
 
 function selectAndSyncSession(sid: string): void {
@@ -236,7 +483,8 @@ function selectAndSyncSession(sid: string): void {
   set(infoBannerAtom, '')
   if (sid !== 'new') {
     void ensureConversationWindowLoaded(sid)
-    maybeAutoSyncFirstView(sid)
+    void maybeAutoHydrateVisibleConversation(sid)
+    triggerAutoSyncForSession(sid)
   }
 }
 
@@ -289,7 +537,8 @@ async function loadInitialState(): Promise<void> {
 
     if (initialTarget !== 'new') {
       await ensureConversationWindowLoaded(initialTarget)
-      maybeAutoSyncFirstView(initialTarget)
+      await maybeAutoHydrateVisibleConversation(initialTarget)
+      triggerAutoSyncForSession(initialTarget)
     }
   } catch (err) {
     set(errorBannerAtom, err instanceof Error ? err.message : String(err))
@@ -510,6 +759,21 @@ async function handleTestApi(): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
+  panelVisibleAtomRef = ctx.visible
+  lastObservedPanelVisible = read(ctx.visible)
+  inFlightAutoSyncSessionIds.clear()
+  autoHydratedMessageKeys.clear()
+  volatileLargeDrafts.clear()
+
+  ctx.subscriptions.push({
+    dispose() {
+      panelVisibleAtomRef = null
+      inFlightAutoSyncSessionIds.clear()
+      autoHydratedMessageKeys.clear()
+      volatileLargeDrafts.clear()
+    }
+  })
+
   ctx.subscriptions.push(
     plugin.on('bilingual.stateUpdated', (payload) => {
       const prevWsKey = read(focusedWorkspaceKeyAtom)
@@ -527,6 +791,9 @@ export function setup(ctx: PanelContext): void {
           [sid]: mergeUpdatedWindow(read(conversationsAtom)[sid], payload.updatedConversation)
         })
         upsertConversationSummary(payload.updatedConversation)
+        if (read(selectedSessionId) === sid) {
+          void maybeAutoHydrateVisibleConversation(sid)
+        }
       }
       if (payload.deletedSessionId) {
         const nextMap = { ...read(conversationsAtom) }
@@ -595,8 +862,31 @@ export function setup(ctx: PanelContext): void {
   void loadInitialState()
 }
 
-function renderMessageCard(msg: BilingualMessage) {
+function renderMessageCard(sid: string, msg: BilingualMessage) {
   const isUser = msg.role === 'user'
+  const opKey = `${sid}:${msg.id}`
+  const isHydrating = read(loadingMessageKeysAtom).includes(opKey)
+  const loadedChars = msg.loadedSourceChars ?? msg.sourceText.length
+  const totalChars = msg.totalSourceChars ?? msg.sourceText.length
+  const pct =
+    msg.sourceTruncated && totalChars > 0
+      ? Math.min(99, Math.max(1, Math.round((loadedChars / totalChars) * 100)))
+      : 100
+
+  const sections = splitMessageIntoRenderSections(msg.sourceText)
+  const totalSections = sections.length
+  const rawSecIdx = read(messageSectionIndexAtom)[opKey] ?? 0
+  const secIdx = Math.min(Math.max(0, rawSecIdx), totalSections - 1)
+  const visibleSectionText = sections[secIdx] ?? ''
+  const markdownNodes = splitMarkdownIntoSafeNodes(visibleSectionText)
+
+  const setSectionIdx = (nextIdx: number) => {
+    set(messageSectionIndexAtom, {
+      ...read(messageSectionIndexAtom),
+      [opKey]: Math.min(Math.max(0, nextIdx), totalSections - 1)
+    })
+  }
+
   return (
     <Box
       key={msg.id}
@@ -611,10 +901,67 @@ function renderMessageCard(msg: BilingualMessage) {
           <Badge tone={isUser ? 'accent' : 'success'}>
             {isUser ? '我' : 'Agent'}
           </Badge>
+          {totalSections > 1 ? (
+            <Badge tone="neutral">
+              第 {secIdx + 1}/{totalSections} 段
+            </Badge>
+          ) : null}
         </Row>
         <RelativeTime at={msg.createdAt} format="short" muted />
       </Row>
-      <Markdown content={msg.sourceText} />
+      {markdownNodes.map((segment, idx) => (
+        <Markdown key={`${msg.id}_md_${secIdx}_${idx}`} content={segment} />
+      ))}
+      {totalSections > 1 ? (
+        <Row justify="between" align="center" wrap>
+          <Text size="xs" muted>
+            超长消息分段浏览（当前显示第 {secIdx + 1}/{totalSections} 段）
+          </Text>
+          <Row gap="xs">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={secIdx <= 0}
+              onPress={() => setSectionIdx(secIdx - 1)}
+            >
+              上一段
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={secIdx >= totalSections - 1}
+              onPress={() => setSectionIdx(secIdx + 1)}
+            >
+              下一段
+            </Button>
+            {secIdx < totalSections - 1 ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                onPress={() => setSectionIdx(totalSections - 1)}
+              >
+                跳至末段
+              </Button>
+            ) : null}
+          </Row>
+        </Row>
+      ) : null}
+      {msg.sourceTruncated ? (
+        <Row justify="between" align="center" wrap>
+          <Text size="xs" muted>
+            长消息分片预览（已加载 {pct}%，完整译文已无损保存在本地）
+          </Text>
+          <Button
+            size="xs"
+            variant="outline"
+            icon="expand"
+            disabled={isHydrating}
+            onPress={() => hydrateTruncatedMessage(sid, msg.id, 8)}
+          >
+            {isHydrating ? '正在加载完整内容…' : '加载完整消息内容'}
+          </Button>
+        </Row>
+      ) : null}
     </Box>
   )
 }
@@ -677,6 +1024,29 @@ function renderChatTab() {
     currentSummary?.messageCount ??
     currentConv?.messages.length ??
     0
+  const renderedMessages = (() => {
+    const msgs = currentConv?.messages ?? []
+    if (msgs.length <= 1) return { list: msgs, hiddenEarlierInMemory: 0 }
+    const keptReversed: BilingualMessage[] = []
+    let usedBytes = 0
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const cardEst = Math.min(
+        estimateStringUtf8Bytes(msgs[i].sourceText) + 512,
+        MAX_SINGLE_MESSAGE_RENDER_BYTES + 1024
+      )
+      if (keptReversed.length > 0 && usedBytes + cardEst > MAX_TOTAL_TREE_MESSAGES_BYTES) {
+        break
+      }
+      keptReversed.push(msgs[i])
+      usedBytes += cardEst
+    }
+    keptReversed.reverse()
+    return {
+      list: keptReversed,
+      hiddenEarlierInMemory: msgs.length - keptReversed.length
+    }
+  })()
+
   const hasEarlier =
     Boolean(currentConv?.hasEarlierMessages) && (currentConv?.windowStartIndex ?? 0) > 0
 
@@ -826,7 +1196,7 @@ function renderChatTab() {
               </Button>
             </Row>
           ) : null}
-          {currentConv.messages.map((msg) => renderMessageCard(msg))}
+          {renderedMessages.list.map((msg) => renderMessageCard(currentSid, msg))}
         </Box>
       )}
 
@@ -956,9 +1326,8 @@ function renderHistoryTab() {
                     variant="outline"
                     icon="open-external"
                     onPress={() => {
-                      set(selectedSessionId, item.sessionId)
+                      selectAndSyncSession(item.sessionId)
                       set(activeTab, 'chat')
-                      void ensureConversationWindowLoaded(item.sessionId)
                     }}
                   >
                     查看对话
@@ -1151,6 +1520,21 @@ export default function Panel() {
   const errText = read(errorBannerAtom)
   const warnText = read(warningBannerAtom)
   const infoText = read(infoBannerAtom)
+
+  if (panelVisibleAtomRef) {
+    const isVisible = read(panelVisibleAtomRef)
+    if (isVisible && !lastObservedPanelVisible) {
+      lastObservedPanelVisible = true
+      queueMicrotask(() => {
+        const sid = read(selectedSessionId)
+        if (sid && sid !== 'new' && !read(loadingInitialAtom)) {
+          triggerAutoSyncForSession(sid)
+        }
+      })
+    } else if (!isVisible && lastObservedPanelVisible) {
+      lastObservedPanelVisible = false
+    }
+  }
 
   return (
     <Stack gap="sm">

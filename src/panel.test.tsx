@@ -409,3 +409,510 @@ test('pages earlier messages on oversized history, surfaces polling errors, and 
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('auto-translates background-completed Tab A on tab switch-back, visibility restore, and remount without duplicate calls or focus theft', async () => {
+  const sidA = 'aaaaaaaa-1111-4111-8111-111111111111'
+  const sidB = 'bbbbbbbb-2222-4222-8222-222222222222'
+
+  let stateA = 'working'
+  let entriesA = [
+    { kind: 'message', role: 'user', text: 'EN: Analyze Tab A architecture' }
+  ]
+  const backTranslateCalls: Record<string, number> = {}
+  let delaySyncAMs = 0
+
+  const sessions = [
+    {
+      orcaSessionId: sidA,
+      environment: 'local',
+      kind: 'chat' as const,
+      agent: 'claude',
+      state: stateA,
+      workspace: 'proj',
+      worktreeId: 'wt-proj',
+      title: 'Tab Alpha',
+      updatedAt: 1795800100000,
+      isFocusedWorkspace: true
+    },
+    {
+      orcaSessionId: sidB,
+      environment: 'local',
+      kind: 'chat' as const,
+      agent: 'codex',
+      state: 'waiting',
+      workspace: 'proj',
+      worktreeId: 'wt-proj',
+      title: 'Tab Beta',
+      updatedAt: 1795800090000,
+      isFocusedWorkspace: true
+    }
+  ]
+
+  // Seed Tab A with existing Turn 1 user message (`messages.length === 1`) while Tab A is `working`!
+  const conversations: Record<string, ConversationRecord> = {
+    [sidA]: {
+      sessionId: sidA,
+      environment: 'local',
+      title: 'Tab Alpha',
+      agent: 'claude',
+      workspace: 'proj',
+      kind: 'chat',
+      updatedAt: 1795800100000,
+      syncCursor: {
+        windowTokens: [],
+        pendingNewUserTurn: true,
+        preSendTokens: []
+      },
+      syncedAssistantCount: 0,
+      lastAssistantSignature: '',
+      messages: [
+        {
+          id: 'usr_a_1',
+          role: 'user',
+          sourceText: '分析标签 A 的架构',
+          englishText: 'EN: Analyze Tab A architecture',
+          createdAt: 1795800100000
+        }
+      ],
+      totalMessageCount: 1,
+      windowStartIndex: 0,
+      hasEarlierMessages: false
+    }
+  }
+
+  let focusedSid = sidA
+  const syncedTextsForA = new Set<string>()
+
+  const host = mockHost({
+    requests: {
+      'bilingual.getState': () => ({
+        sessions: sessions.map((s) => (s.orcaSessionId === sidA ? { ...s, state: stateA } : s)),
+        conversations: { ...conversations },
+        conversationSummaries: Object.values(conversations).map((c) => ({
+          sessionId: c.sessionId,
+          title: c.title,
+          agent: c.agent,
+          workspace: c.workspace,
+          kind: c.kind,
+          updatedAt: c.updatedAt,
+          messageCount: c.messages.length
+        })),
+        activeSessionIds: stateA === 'working' ? [sidA] : [],
+        focusedWorkspaceKey: 'wt-proj',
+        focusedWorkspaceName: 'proj',
+        focusedSessionId: focusedSid,
+        config: {
+          baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'qwen-mt-flash',
+          sourceLang: 'Chinese',
+          defaultAgent: 'claude',
+          csvKeyPath: '',
+          translateOrchestrationHook: true,
+          hasApiKey: true,
+          maskedApiKey: 'sk-panel...1234',
+          keySource: 'keyring'
+        }
+      }),
+      'bilingual.syncSession': async (input) => {
+        if (input.sessionId === sidA && delaySyncAMs > 0) {
+          await new Promise((r) => setTimeout(r, delaySyncAMs))
+        }
+        if (input.sessionId !== sidA) {
+          return { syncedCount: 0, sessionState: 'waiting', conversation: conversations[input.sessionId] ?? null }
+        }
+        let added = 0
+        for (const e of entriesA) {
+          if (e.role === 'assistant' && !syncedTextsForA.has(e.text)) {
+            syncedTextsForA.add(e.text)
+            backTranslateCalls[e.text] = (backTranslateCalls[e.text] ?? 0) + 1
+            conversations[sidA] = {
+              ...conversations[sidA],
+              updatedAt: Date.now(),
+              syncedAssistantCount: conversations[sidA].syncedAssistantCount + 1,
+              messages: [
+                ...conversations[sidA].messages,
+                {
+                  id: `asst_${conversations[sidA].messages.length}`,
+                  role: 'assistant',
+                  sourceText: `【中文回译】${e.text}`,
+                  englishText: e.text,
+                  createdAt: Date.now()
+                }
+              ],
+              totalMessageCount: conversations[sidA].messages.length + 1
+            }
+            added++
+          }
+        }
+        return {
+          syncedCount: added,
+          sessionState: stateA,
+          conversation: conversations[sidA]
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.equal(view.valueOf({ label: '全部会话切换' }), sidA)
+  assert.ok(view.find({ text: /分析标签 A 的架构/ }))
+
+  // 1. While Tab A is `working`, user switches to Tab B!
+  await view.select({ label: '全部会话切换' }, sidB)
+  assert.equal(view.valueOf({ label: '全部会话切换' }), sidB)
+
+  // 2. Tab A finishes in the background while user is on Tab B (missed push / background completion)
+  stateA = 'done'
+  entriesA = [
+    ...entriesA,
+    { kind: 'message', role: 'assistant', text: 'Tab A background reply 1.' }
+  ]
+
+  // 3. User switches back to Tab A -> MUST auto-translate without manual sync!
+  await view.select({ label: '全部会话切换' }, sidA)
+  await view.settled()
+  assert.ok(
+    view.find({ text: /【中文回译】Tab A background reply 1\./ }),
+    'Switching back to Tab A must automatically translate its completed background reply!'
+  )
+  assert.equal(backTranslateCalls['Tab A background reply 1.'], 1)
+
+  // 4. Repeatedly switching A -> B -> A -> B -> A must NOT re-translate (`count === 1`) and must NOT bleed to B!
+  await view.select({ label: '全部会话切换' }, sidB)
+  assert.equal(view.find({ text: /Tab A background reply 1/ }), null, 'Must never bleed Tab A reply into Tab B!')
+  await view.select({ label: '全部会话切换' }, sidA)
+  await view.select({ label: '全部会话切换' }, sidB)
+  await view.select({ label: '全部会话切换' }, sidA)
+  await view.settled()
+  assert.equal(backTranslateCalls['Tab A background reply 1.'], 1, 'Repeated switch-back must translate only once!')
+
+  // 5. Panel loses visibility (`setVisible(false)`), Tab A finishes a 2nd reply, panel regains visibility (`setVisible(true)`) -> auto-translates!
+  await view.setVisible(false)
+  entriesA = [
+    ...entriesA,
+    { kind: 'message', role: 'assistant', text: 'Tab A reply while panel hidden.' }
+  ]
+  await view.setVisible(true)
+  await view.settled()
+  assert.ok(
+    view.find({ text: /【中文回译】Tab A reply while panel hidden\./ }),
+    'Restoring panel visibility on Tab A must auto-translate completed reply!'
+  )
+  assert.equal(backTranslateCalls['Tab A reply while panel hidden.'], 1)
+
+  // 6. Slow sync on Tab A while user switches to Tab B must NOT hijack focus back to Tab A!
+  delaySyncAMs = 40
+  entriesA = [
+    ...entriesA,
+    { kind: 'message', role: 'assistant', text: 'Tab A slow reply 3.' }
+  ]
+  await view.select({ label: '全部会话切换' }, sidB)
+  const switchToAPromise = view.select({ label: '全部会话切换' }, sidA)
+  await new Promise((r) => setTimeout(r, 8))
+  const quickBackToBPromise = view.select({ label: '全部会话切换' }, sidB)
+  await Promise.all([switchToAPromise, quickBackToBPromise])
+  await view.settled()
+  assert.equal(view.valueOf({ label: '全部会话切换' }), sidB, 'Slow Tab A sync must not steal focus from Tab B!')
+  delaySyncAMs = 0
+
+  // 7. Unmount & remount panel on Tab A when a 4th reply completed while unmounted -> auto-translates on mount!
+  await view.unmount()
+  focusedSid = sidA
+  entriesA = [
+    ...entriesA,
+    { kind: 'message', role: 'assistant', text: 'Tab A reply while panel unmounted.' }
+  ]
+  const viewRemounted = await mount(panel, { host })
+  await viewRemounted.settled()
+  assert.ok(
+    viewRemounted.find({ text: /【中文回译】Tab A reply while panel unmounted\./ }),
+    'Remounting panel on Tab A must auto-translate completed reply!'
+  )
+  assert.equal(backTranslateCalls['Tab A reply while panel unmounted.'], 1)
+
+  assert.deepEqual(viewRemounted.errors, [])
+  assert.deepEqual(viewRemounted.refusals, [])
+  await viewRemounted.unmount()
+})
+
+test('auto-hydrates wire-truncated messages, loads >600k-char messages on demand, preserves hydration across updates, and handles >220KiB drafts without refusals', async () => {
+  const sidAuto = 'cccccccc-3333-4333-8333-333333333333'
+  const sidHuge = 'dddddddd-4444-4444-8444-444444444444'
+
+  const autoFullText = `${'自动分片补全正文段落🧪'.repeat(6000)}【自动补全完整结尾标记】`
+  const autoPreview = autoFullText.slice(0, 20000)
+
+  const hugePrefix = `${'超巨型按需拉取消息前段内容🧪'.repeat(6500)}`
+  const hugeSuffix = `${'超巨型按需拉取消息后段内容🚀'.repeat(6500)}【手动点击按需取回完整结尾标记】`
+  let sentLargeDraftLength = 0
+
+  const host = mockHost({
+    requests: {
+      'bilingual.getState': () => ({
+        sessions: [
+          {
+            orcaSessionId: sidAuto,
+            environment: 'local',
+            kind: 'chat',
+            agent: 'claude',
+            state: 'waiting',
+            workspace: 'repo',
+            worktreeId: 'wt-repo',
+            title: 'Auto Hydrate Tab',
+            updatedAt: 1795950020000,
+            isFocusedWorkspace: true
+          },
+          {
+            orcaSessionId: sidHuge,
+            environment: 'local',
+            kind: 'chat',
+            agent: 'codex',
+            state: 'waiting',
+            workspace: 'repo',
+            worktreeId: 'wt-repo',
+            title: 'Manual Hydrate Tab',
+            updatedAt: 1795950010000,
+            isFocusedWorkspace: true
+          }
+        ],
+        conversations: {
+          [sidAuto]: {
+            sessionId: sidAuto,
+            environment: 'local',
+            title: 'Auto Hydrate Tab',
+            agent: 'claude',
+            workspace: 'repo',
+            kind: 'chat',
+            updatedAt: 1795950020000,
+            syncedAssistantCount: 1,
+            lastAssistantSignature: 'sig_auto',
+            messages: [
+              {
+                id: 'msg_auto_1',
+                role: 'assistant',
+                sourceText: autoPreview,
+                englishText: '',
+                createdAt: 1795950020000,
+                sourceTruncated: true,
+                loadedSourceChars: autoPreview.length,
+                totalSourceChars: autoFullText.length
+              }
+            ]
+          },
+          [sidHuge]: {
+            sessionId: sidHuge,
+            environment: 'local',
+            title: 'Manual Hydrate Tab',
+            agent: 'codex',
+            workspace: 'repo',
+            kind: 'chat',
+            updatedAt: 1795950010000,
+            syncedAssistantCount: 1,
+            lastAssistantSignature: 'sig_huge',
+            messages: [
+              {
+                id: 'msg_huge_1',
+                role: 'assistant',
+                sourceText: hugePrefix,
+                englishText: '',
+                createdAt: 1795950010000,
+                sourceTruncated: true,
+                loadedSourceChars: hugePrefix.length,
+                totalSourceChars: 650_000
+              }
+            ]
+          }
+        },
+        activeSessionIds: [],
+        focusedWorkspaceKey: 'wt-repo',
+        focusedWorkspaceName: 'repo',
+        focusedSessionId: sidAuto,
+        config: {
+          baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'qwen-mt-flash',
+          sourceLang: 'Chinese',
+          defaultAgent: 'claude',
+          csvKeyPath: '',
+          translateOrchestrationHook: true,
+          hasApiKey: true,
+          maskedApiKey: 'sk-test...9999',
+          keySource: 'keyring'
+        }
+      }),
+      'bilingual.syncSession': () => ({
+        syncedCount: 0,
+        sessionState: 'waiting',
+        conversation: null
+      }),
+      'bilingual.getMessageChunk': (input) => {
+        if (input.sessionId === sidAuto && input.messageId === 'msg_auto_1') {
+          const rest = autoFullText.slice(input.offsetChars ?? 0)
+          return {
+            found: true,
+            chunk: rest,
+            nextOffsetChars: autoFullText.length,
+            totalChars: autoFullText.length,
+            done: true
+          }
+        }
+        return {
+          found: true,
+          chunk: hugeSuffix,
+          nextOffsetChars: 650_000,
+          totalChars: 650_000,
+          done: true
+        }
+      },
+      'bilingual.send': (input) => {
+        sentLargeDraftLength = input.sourceText.length
+        return {
+          sessionId: input.sessionId,
+          message: {
+            id: 'usr_large',
+            role: 'user',
+            sourceText: input.sourceText.slice(0, 1024),
+            englishText: 'EN: large prompt',
+            createdAt: 1795950030000
+          },
+          conversation: {
+            sessionId: input.sessionId,
+            environment: 'local',
+            title: 'Manual Hydrate Tab',
+            agent: 'codex',
+            workspace: 'repo',
+            kind: 'chat',
+            updatedAt: 1795950030000,
+            syncedAssistantCount: 1,
+            lastAssistantSignature: 'sig_huge',
+            messages: []
+          },
+          sessions: [
+            {
+              orcaSessionId: sidAuto,
+              environment: 'local',
+              kind: 'chat',
+              agent: 'claude',
+              state: 'waiting',
+              workspace: 'repo',
+              worktreeId: 'wt-repo',
+              title: 'Auto Hydrate Tab',
+              updatedAt: 1795950020000,
+              isFocusedWorkspace: true
+            },
+            {
+              orcaSessionId: sidHuge,
+              environment: 'local',
+              kind: 'chat',
+              agent: 'codex',
+              state: 'waiting',
+              workspace: 'repo',
+              worktreeId: 'wt-repo',
+              title: 'Manual Hydrate Tab',
+              updatedAt: 1795950030000,
+              isFocusedWorkspace: true
+            }
+          ]
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.settled()
+
+  // 1. `sidAuto` (<600k chars) auto-hydrates its remaining chunk via `bilingual.getMessageChunk` and shows the tail marker!
+  assert.ok(
+    view.find({ text: /【自动补全完整结尾标记】/ }),
+    'Wire-truncated message <=600k chars must auto-hydrate and render completely!'
+  )
+
+  // Posting another truncated `stateUpdated` broadcast for `sidAuto` MUST NOT clobber the already-hydrated full message!
+  await view.post('bilingual.stateUpdated', {
+    updatedConversation: {
+      sessionId: sidAuto,
+      environment: 'local',
+      title: 'Auto Hydrate Tab',
+      agent: 'claude',
+      workspace: 'repo',
+      kind: 'chat',
+      updatedAt: 1795950025000,
+      syncedAssistantCount: 1,
+      lastAssistantSignature: 'sig_auto',
+      messages: [
+        {
+          id: 'msg_auto_1',
+          role: 'assistant',
+          sourceText: autoPreview,
+          englishText: '',
+          createdAt: 1795950020000,
+          sourceTruncated: true,
+          loadedSourceChars: autoPreview.length,
+          totalSourceChars: autoFullText.length
+        }
+      ]
+    }
+  })
+  assert.ok(
+    view.find({ text: /【自动补全完整结尾标记】/ }),
+    'Subsequent truncated wire broadcast must preserve already-hydrated full text!'
+  )
+
+  // 2. Switch to `sidHuge` (>600k chars / >350 KiB hydrated) -> shows explicit `"加载完整消息内容"` button,
+  //    loads full content on click, and splits into navigable `<512KiB` tree sections (`跳至末段`) with zero refusals!
+  await view.select({ label: '全部会话切换' }, sidHuge)
+  await view.settled()
+  assert.ok(view.find({ text: '加载完整消息内容' }))
+  await view.press({ text: '加载完整消息内容' })
+  await view.settled()
+  assert.equal(view.find({ text: '加载完整消息内容' }), null)
+  if (view.find({ text: '跳至末段' })) {
+    await view.press({ text: '跳至末段' })
+    await view.settled()
+  }
+  assert.ok(view.find({ text: /【手动点击按需取回完整结尾标记】/ }))
+
+  // 3. Accumulating >262,144 UTF-8 bytes of drafts across multiple sessions keeps each Textarea within Orca's
+  //    `maxTextLength` (16,384 chars) AND keeps persisted workspace atom strictly under 262,144 bytes while
+  //    preserving evicted background drafts losslessly in memory!
+  const perSessionDraft = '多会话超长草稿持久化保护验证'.repeat(1000) // 14,000 chars (~42 KiB UTF-8) <= 16,384 maxTextLength
+  const seededWorkspaceDrafts: Record<string, string> = {
+    [sidAuto]: perSessionDraft
+  }
+  for (let i = 0; i < 5; i++) {
+    seededWorkspaceDrafts[`other-session-${i}`] = perSessionDraft
+  }
+  await view.unmount()
+
+  const viewDrafts = await mount(panel, {
+    host,
+    persisted: {
+      workspace: {
+        draftsBySessionV2: seededWorkspaceDrafts // ~252 KiB initial across 6 sessions
+      }
+    }
+  })
+  await viewDrafts.settled()
+  await viewDrafts.select({ label: '全部会话切换' }, sidHuge)
+  const activeTypingPrompt = '在新会话继续输入中文草稿触发跨会话容量收敛保护🧪'
+  await viewDrafts.type({ label: '输入内容' }, activeTypingPrompt, { replace: true })
+  const persistedWorkspaceJson = JSON.stringify(viewDrafts.persisted.workspace)
+  assert.ok(
+    Buffer.byteLength(persistedWorkspaceJson, 'utf8') < 200 * 1024,
+    `Persisted workspace draft atom (${Buffer.byteLength(persistedWorkspaceJson, 'utf8')} B) must stay < 200 KiB (< 262,144 B)!`
+  )
+  await viewDrafts.press({ text: '翻译并发送' })
+  assert.equal(sentLargeDraftLength, activeTypingPrompt.length, 'Active draft must be sent losslessly!')
+
+  // Switch back to `sidAuto` whose 42 KiB draft was evicted from persisted workspace storage into `volatileLargeDrafts` -> still intact!
+  await viewDrafts.select({ label: '全部会话切换' }, sidAuto)
+  assert.equal(
+    (viewDrafts.valueOf({ label: '输入内容' }) as string).length,
+    perSessionDraft.length,
+    'Background session draft spilled to volatile memory must remain 100% intact!'
+  )
+
+  assert.deepEqual(viewDrafts.errors, [])
+  assert.deepEqual(viewDrafts.warnings, [])
+  assert.deepEqual(viewDrafts.refusals, [])
+  await viewDrafts.unmount()
+})

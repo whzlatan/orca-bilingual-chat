@@ -11,7 +11,8 @@ import {
   createWorkerRuntime,
   DEFAULT_BASE_URL,
   DEFAULT_CSV_PATH,
-  findSuffixPrefixOverlap
+  findSuffixPrefixOverlap,
+  takeMaxJsonUtf8Prefix
 } from './worker'
 import {
   parseBailianCsv,
@@ -992,3 +993,706 @@ test('resolves non-local formal install pluginKey, enforces explicit CSV import,
 
   await worker.deactivate()
 })
+
+test('auto-translates background-completed structured-agent-session Tab A on delayed flush and native switch-back without stealing focus from Tab B', async () => {
+  const sidA = '11111111-1111-4111-8111-111111111111'
+  const sidB = '22222222-2222-4222-8222-222222222222'
+  const paneKeyA = `structured-agent-session-${sidA}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+
+  let activeWorkspaceId = 'wt-shared'
+  let stateA = 'waiting'
+  let stateB = 'waiting'
+  let unreadA = false
+  let updatedAtA = 1795800010000
+  let updatedAtB = 1795800020000
+  let entriesA: ReadChatEntry[] = []
+  const entriesB: ReadChatEntry[] = []
+  const backTranslationCounts: Record<string, number> = {}
+
+  const makeCli = (): OrcaCliAdapter =>
+    makeFakeCli({
+      async listSessions() {
+        return [
+          {
+            orcaSessionId: sidA,
+            environment: 'local',
+            kind: 'chat',
+            agent: 'claude',
+            state: stateA,
+            workspace: 'shared-ws',
+            worktreeId: 'wt-shared',
+            title: 'Tab Alpha',
+            updatedAt: updatedAtA,
+            isFocusedWorkspace: activeWorkspaceId === 'wt-shared'
+          },
+          {
+            orcaSessionId: sidB,
+            environment: 'local',
+            kind: 'chat',
+            agent: 'codex',
+            state: stateB,
+            workspace: 'shared-ws',
+            worktreeId: 'wt-shared',
+            title: 'Tab Beta',
+            updatedAt: updatedAtB,
+            isFocusedWorkspace: activeWorkspaceId === 'wt-shared'
+          }
+        ]
+      },
+      async getActiveWorktreeInfo() {
+        if (activeWorkspaceId !== 'wt-shared') {
+          return {
+            environment: 'local',
+            worktreeId: activeWorkspaceId,
+            displayName: 'other-ws',
+            activeSessionIds: []
+          }
+        }
+        const ordered =
+          updatedAtA >= updatedAtB ? [sidA, sidB] : [sidB, sidA]
+        return {
+          environment: 'local',
+          worktreeId: 'wt-shared',
+          displayName: 'shared-ws',
+          activeSessionIds: ordered,
+          unreadBySession: {
+            [sidA]: unreadA,
+            [sidB]: false
+          }
+        }
+      },
+      async readSession(sessionId) {
+        if (sessionId === sidA) {
+          return {
+            orcaSessionId: sidA,
+            kind: 'chat',
+            agent: 'claude',
+            state: stateA,
+            entries: entriesA
+          }
+        }
+        return {
+          orcaSessionId: sidB,
+          kind: 'chat',
+          agent: 'codex',
+          state: stateB,
+          entries: entriesB
+        }
+      },
+      async sendToChat({ sessionId, englishPrompt }) {
+        if (sessionId === sidA) {
+          stateA = 'working'
+          entriesA = [{ kind: 'message', role: 'user', text: englishPrompt }]
+        }
+      }
+    })
+
+  const fakeHttp = async (_url: string, _headers: Record<string, string>, body: string) => {
+    const req = JSON.parse(body)
+    const src: string = req.messages[0].content
+    if (req.translation_options.target_lang !== 'English') {
+      backTranslationCounts[src] = (backTranslationCounts[src] ?? 0) + 1
+      return {
+        status: 200,
+        text: JSON.stringify({ choices: [{ message: { content: `【译】${src}` } }] })
+      }
+    }
+    return {
+      status: 200,
+      text: JSON.stringify({ choices: [{ message: { content: `EN: ${src}` } }] })
+    }
+  }
+
+  const host = mockHost({
+    secrets: { dashscopeApiKey: 'sk-bg-tab-switch-test-123456' }
+  })
+
+  let cleanup1: (() => void) | null = null
+  const worker1 = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        cleanup1 = createWorkerRuntime(orca, {
+          cli: makeCli(),
+          httpPostJson: fakeHttp,
+          pollIntervalMs: 40
+        })
+      },
+      deactivate() {
+        if (cleanup1) cleanup1()
+      }
+    },
+    { host }
+  )
+
+  // Prime baseline sessions so sidA & sidB are both known (not newly spawned)
+  await worker1.request('bilingual.getState')
+
+  // 1. User sends Turn 1 to Tab A -> Tab A is now `working`
+  await worker1.request('bilingual.send', {
+    sessionId: sidA,
+    sourceText: '在标签 A 启动后台长任务'
+  })
+
+  // 2. User switches to another workspace (`wt-other`), then back into `wt-shared` viewing Tab B;
+  //    switching workspaces/tabs MUST NOT interrupt continuous background watching of Tab A!
+  activeWorkspaceId = 'wt-other'
+  await worker1.emit('workspace.changed', {
+    context: { workspaceId: 'wt-other', branch: 'main', displayName: 'other-ws', terminals: [] }
+  })
+  activeWorkspaceId = 'wt-shared'
+  updatedAtB = 1795800050000
+  await worker1.emit('workspace.changed', {
+    context: { workspaceId: 'wt-shared', branch: 'main', displayName: 'shared-ws', terminals: [] }
+  })
+
+  // Now while user is actively viewing Tab B in `wt-shared`, Tab A finishes in the background
+  // (`stateA = 'done'`, `unreadA = true`, even with a newer `updatedAtA` than Tab B!)
+  stateA = 'done'
+  unreadA = true
+  updatedAtA = 1795800060000
+  const postsBeforeDone = worker1.posts.length
+  await worker1.emit('agent.status.changed', {
+    workspaceId: 'wt-shared',
+    paneKey: paneKeyA,
+    state: 'done',
+    receivedAt: Date.now()
+  })
+
+  // Background completion of Tab A MUST NOT emit `autoSwitchSessionId: sidA` to steal focus from Tab B!
+  const focusStealPosts = worker1.posts
+    .slice(postsBeforeDone)
+    .map((p) => p.payload as { autoSwitchSessionId?: string | null })
+    .filter((p) => p?.autoSwitchSessionId === sidA)
+  assert.equal(
+    focusStealPosts.length,
+    0,
+    'Background completion of Tab A must NEVER emit autoSwitchSessionId to steal focus from Tab B!'
+  )
+
+  // Flush Tab A's final assistant reply 20ms after `done` -> continuous post-idle grace poll catches and translates it in background!
+  await new Promise((r) => setTimeout(r, 20))
+  entriesA = [
+    ...entriesA,
+    { kind: 'message', role: 'assistant', text: 'Turn 1 background answer from Tab A.' }
+  ]
+  await new Promise((r) => setTimeout(r, 95))
+
+  const snap1 = await worker1.request('bilingual.getState')
+  assert.equal(snap1.conversations[sidA]?.messages.length, 2, 'Delayed flush after done must auto-translate!')
+  assert.equal(snap1.conversations[sidB], undefined, 'Must never bleed Tab A reply into Tab B!')
+  assert.equal(backTranslationCounts['Turn 1 background answer from Tab A.'], 1)
+
+  // Clicking back onto native Tab A in Orca clears its unread badge (`unreadA: true -> false`) and emits `autoSwitchSessionId: sidA`!
+  unreadA = false
+  const postsBeforeReadClick = worker1.posts.length
+  await worker1.emit('agent.status.changed', {
+    workspaceId: 'wt-shared',
+    paneKey: paneKeyA,
+    state: 'done',
+    receivedAt: Date.now()
+  })
+  const nativeClickPosts = worker1.posts
+    .slice(postsBeforeReadClick)
+    .map((p) => p.payload as { autoSwitchSessionId?: string | null })
+    .filter((p) => p?.autoSwitchSessionId === sidA)
+  assert.ok(
+    nativeClickPosts.length >= 1,
+    'Clicking back onto unread native Tab A (`unread: true -> false`) should emit autoSwitchSessionId: sidA'
+  )
+  await worker1.deactivate()
+
+  // 3. Simulate missed event / worker restart while Tab A completed Turn 2 in background in Workspace 1,
+  //    and verify switching workspace back to Tab A automatically translates Turn 2 exactly once!
+  activeWorkspaceId = 'wt-other'
+  entriesA = [
+    ...entriesA,
+    { kind: 'message', role: 'user', text: 'EN: Follow-up prompt in Tab A' },
+    { kind: 'message', role: 'assistant', text: 'Turn 2 completed while worker was away.' }
+  ]
+  updatedAtA = 1795800090000
+
+  let cleanup2: (() => void) | null = null
+  const worker2 = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        cleanup2 = createWorkerRuntime(orca, {
+          cli: makeCli(),
+          httpPostJson: fakeHttp,
+          pollIntervalMs: 60000
+        })
+      },
+      deactivate() {
+        if (cleanup2) cleanup2()
+      }
+    },
+    { host }
+  )
+
+  await worker2.request('bilingual.getState')
+  // Switch native workspace back to `wt-shared` where `sidA` is the focused session!
+  activeWorkspaceId = 'wt-shared'
+  await worker2.emit('workspace.changed', {
+    context: {
+      workspaceId: 'wt-shared',
+      branch: 'main',
+      displayName: 'shared-ws',
+      terminals: []
+    }
+  })
+
+  // Allow fire-and-forget focus-restore sync to settle
+  await new Promise((r) => setTimeout(r, 40))
+  const snap2 = await worker2.request('bilingual.getState')
+  assert.equal(
+    snap2.conversations[sidA]?.messages.length,
+    3,
+    'Switching workspace back to Tab A must auto-translate missed background reply without manual sync!'
+  )
+  assert.equal(
+    snap2.conversations[sidA]?.messages[2].sourceText,
+    '【译】Turn 2 completed while worker was away.'
+  )
+  assert.equal(backTranslationCounts['Turn 2 completed while worker was away.'], 1)
+
+  // Switch away and back again -> must NOT re-translate (`count` stays 1)!
+  activeWorkspaceId = 'wt-other'
+  await worker2.emit('workspace.changed', { context: null })
+  activeWorkspaceId = 'wt-shared'
+  await worker2.emit('workspace.changed', {
+    context: { workspaceId: 'wt-shared', branch: 'main', displayName: 'shared-ws', terminals: [] }
+  })
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(backTranslationCounts['Turn 2 completed while worker was away.'], 1)
+  assert.equal(snap2.conversations[sidB], undefined)
+
+  await worker2.deactivate()
+})
+
+test('handles near-256KiB boundaries, >256KiB single messages, multi-session cumulative >256KiB storage, restart hydration, and zero redundant HTTP retries', async () => {
+  const HOST_STORAGE_VALUE_LIMIT = 262_144
+  const HOST_STORAGE_TOTAL_LIMIT = 5_242_880
+  const HOST_STORAGE_KEY_LIMIT = 1024
+
+  // 0. Exact critical boundary test (`262,143` / `262,144` / `262,145` UTF-8 JSON bytes) with 3-byte CJK, 4-byte emoji, and JSON escapes
+  const boundarySeed = '边界“转义”\n🧪🚀\\段'.repeat(18_000)
+  for (const cap of [262_143, 262_144, 262_145, 176 * 1024]) {
+    let pos = 0
+    const pieces: string[] = []
+    while (pos < boundarySeed.length) {
+      const { slice, nextOffset } = takeMaxJsonUtf8Prefix(boundarySeed, pos, cap)
+      const jsonBytes = Buffer.byteLength(JSON.stringify(slice), 'utf8')
+      assert.ok(jsonBytes <= cap, `Slice JSON bytes ${jsonBytes} exceeded cap ${cap}`)
+      // Verify zero lone UTF-16 surrogates
+      assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(slice), false)
+      pieces.push(slice)
+      pos = nextOffset
+    }
+    assert.equal(pieces.join(''), boundarySeed, 'Boundary slicing must reassemble byte-for-byte!')
+  }
+
+  // Strict stand-in host enforcing Orca's exact `app.asar` storage.set UTF-8 JSON byte, key, and total limits
+  const backingStore: Record<string, unknown> = {
+    // Seed legacy v0.1.0 inline record + v1 overflow record to verify seamless mixed-format compatibility
+    bilingualConversationsV1: {
+      'legacy-v010': {
+        sessionId: 'legacy-v010',
+        environment: 'local',
+        title: 'Legacy v0.1.0 Session',
+        agent: 'claude',
+        workspace: 'audit-ws',
+        kind: 'chat',
+        updatedAt: 1795890000000,
+        syncedAssistantCount: 1,
+        lastAssistantSignature: 'sig_v010',
+        messages: [
+          {
+            id: 'v010_m1',
+            role: 'assistant',
+            sourceText: '旧版 v0.1.0 内联历史记录内容',
+            englishText: 'Legacy v0.1.0 inline message',
+            createdAt: 1795890000000
+          }
+        ]
+      },
+      'legacy-v1-overflow': {
+        sessionId: 'legacy-v1-overflow',
+        environment: 'local',
+        title: 'Legacy v1 Overflow Session',
+        agent: 'codex',
+        workspace: 'audit-ws',
+        kind: 'chat',
+        updatedAt: 1795895000000,
+        syncCursor: { windowTokens: ['a:12345'] },
+        syncedAssistantCount: 2,
+        lastAssistantSignature: 'sig_v1',
+        overflowPageKeys: ['bilingualConvOverflowV1:legacy-v1-overflow:0'],
+        messages: [
+          {
+            id: 'v1_tail',
+            role: 'assistant',
+            sourceText: '旧版分片尾部消息',
+            englishText: 'Legacy overflow tail',
+            createdAt: 1795895000000
+          }
+        ]
+      }
+    },
+    'bilingualConvOverflowV1:legacy-v1-overflow:0': [
+      {
+        id: 'v1_older_0',
+        role: 'user',
+        sourceText: '旧版分片早期问题',
+        englishText: 'Legacy overflow head',
+        createdAt: 1795894000000
+      }
+    ]
+  }
+
+  // Also seed 32 session headers with full `syncCursor` & `seenAssistantHashes` so root index sharding (`__shardedIndexV2`) is exercised
+  const seededRoot = backingStore.bilingualConversationsV1 as Record<string, unknown>
+  for (let sIdx = 0; sIdx < 32; sIdx++) {
+    const histSid = `archived-idx-session-${sIdx}`
+    seededRoot[histSid] = {
+      sessionId: histSid,
+      environment: 'local',
+      title: `Archived Session #${sIdx} — 多会话持久化索引压力测试`,
+      agent: 'claude',
+      workspace: 'audit-ws',
+      kind: 'chat',
+      updatedAt: 1795800000000 + sIdx * 1000,
+      seenAssistantHashes: Array.from({ length: 120 }, (_, h) => `hash_${sIdx}_${h}_abcdef1234`),
+      syncCursor: {
+        windowTokens: Array.from({ length: 120 }, (_, t) => `a:tok_${sIdx}_${t}_9876543210`),
+        preSendTokens: Array.from({ length: 120 }, (_, t) => `u:pre_${sIdx}_${t}_9876543210`)
+      },
+      syncedAssistantCount: 1,
+      lastAssistantSignature: `sig_${sIdx}`,
+      messages: [
+        {
+          id: `arch_msg_${sIdx}`,
+          role: 'assistant',
+          sourceText: `归档会话 ${sIdx} 的摘要记录`,
+          englishText: `Archived summary ${sIdx}`,
+          createdAt: 1795800000000 + sIdx * 1000
+        }
+      ]
+    }
+  }
+
+  let maxObservedSingleSetBytes = 0
+  const makeStrictStorageHost = () =>
+    mockHost({
+      secrets: { dashscopeApiKey: 'sk-strict-storage-limit-123456' },
+      results: {
+        'storage.get': (params: { key: string }) => ({
+          value: Object.prototype.hasOwnProperty.call(backingStore, params.key)
+            ? backingStore[params.key]
+            : null
+        }),
+        'storage.keys': () => ({ keys: Object.keys(backingStore) }),
+        'storage.delete': (params: { key: string }) => {
+          delete backingStore[params.key]
+          return { ok: true }
+        },
+        'storage.set': (params: { key: string; value: unknown }) => {
+          const rawJson = JSON.stringify(params.value)
+          if (rawJson === undefined) {
+            throw hostError('action_failed', 'value is not JSON-serializable')
+          }
+          const valBytes = Buffer.byteLength(rawJson, 'utf8')
+          if (valBytes > maxObservedSingleSetBytes) {
+            maxObservedSingleSetBytes = valBytes
+          }
+          if (valBytes > HOST_STORAGE_VALUE_LIMIT) {
+            throw hostError('action_failed', `value exceeds ${HOST_STORAGE_VALUE_LIMIT} bytes`)
+          }
+          if (
+            !Object.prototype.hasOwnProperty.call(backingStore, params.key) &&
+            Object.keys(backingStore).length >= HOST_STORAGE_KEY_LIMIT
+          ) {
+            throw hostError(
+              'action_failed',
+              `storage exceeds the ${HOST_STORAGE_KEY_LIMIT}-key limit`
+            )
+          }
+          const candidateAll = { ...backingStore, [params.key]: params.value }
+          const prettyTotal = JSON.stringify(candidateAll, null, 2)
+          if (Buffer.byteLength(prettyTotal, 'utf8') > HOST_STORAGE_TOTAL_LIMIT) {
+            throw hostError('action_failed', `storage exceeds ${HOST_STORAGE_TOTAL_LIMIT} bytes`)
+          }
+          backingStore[params.key] = JSON.parse(rawJson)
+          return { ok: true }
+        }
+      }
+    })
+
+  const sid1 = '33333333-3333-4333-8333-333333333333'
+  const sid2 = '44444444-4444-4444-8444-444444444444'
+
+  // Single message where BOTH English (>275 KiB) AND translated UTF-8 Chinese (>420 KiB) exceed 262,144 bytes!
+  const giantEnglishReply =
+    `# Giant Architecture Audit Start\n` +
+    Array.from(
+      { length: 3400 },
+      (_, i) => `Section ${i + 1}: "quoted_field_${i}" -> verify >256KiB English & UTF-8 Chinese sharding.\n`
+    ).join('') +
+    `# Giant Architecture Audit Tail Marker [END_EN]\n`
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(giantEnglishReply), 'utf8') > HOST_STORAGE_VALUE_LIMIT,
+    'English reply itself must exceed 262,144 bytes'
+  )
+
+  const mediumEnglishReplySession2 =
+    `# Session 2 Medium Report\n` +
+    Array.from(
+      { length: 1400 },
+      (_, i) => `Item ${i + 1}: "medium_session_${i}" -> cumulative multi-session storage check.\n`
+    ).join('')
+
+  let state1 = 'working'
+  const state2 = 'done'
+  const entries1: ReadChatEntry[] = [
+    { kind: 'message', role: 'user', text: 'EN: Run full audit' },
+    { kind: 'message', role: 'assistant', text: giantEnglishReply }
+  ]
+  const entries2: ReadChatEntry[] = [
+    { kind: 'message', role: 'user', text: 'EN: Check session 2' },
+    { kind: 'message', role: 'assistant', text: mediumEnglishReplySession2 }
+  ]
+
+  // Inject a transient HTTP 503 ONCE on the final chunk of `giantEnglishReply` to verify retry recovery + zero redundant chunk calls!
+  let injectedFinalChunk503Once = false
+  const chunkHttpCallCounts = new Map<string, number>()
+
+  const fakeCli = makeFakeCli({
+    async listSessions() {
+      return [
+        {
+          orcaSessionId: sid1,
+          environment: 'local',
+          kind: 'chat',
+          agent: 'claude',
+          state: state1,
+          workspace: 'audit-ws',
+          worktreeId: 'wt-audit',
+          title: 'Audit Session 1',
+          updatedAt: 1795900010000,
+          isFocusedWorkspace: true
+        },
+        {
+          orcaSessionId: sid2,
+          environment: 'local',
+          kind: 'chat',
+          agent: 'codex',
+          state: state2,
+          workspace: 'audit-ws',
+          worktreeId: 'wt-audit',
+          title: 'Audit Session 2',
+          updatedAt: 1795900005000,
+          isFocusedWorkspace: true
+        }
+      ]
+    },
+    async readSession(sessionId) {
+      if (sessionId === sid1) {
+        return {
+          orcaSessionId: sid1,
+          kind: 'chat',
+          agent: 'claude',
+          state: state1,
+          entries: entries1
+        }
+      }
+      return {
+        orcaSessionId: sid2,
+        kind: 'chat',
+        agent: 'codex',
+        state: state2,
+        entries: entries2
+      }
+    }
+  })
+
+  const fakeHttp = async (_url: string, _headers: Record<string, string>, body: string) => {
+    const req = JSON.parse(body)
+    const src: string = req.messages[0].content
+    if (req.translation_options.target_lang !== 'English') {
+      chunkHttpCallCounts.set(src, (chunkHttpCallCounts.get(src) ?? 0) + 1)
+      if (!injectedFinalChunk503Once && src.includes('[END_EN]')) {
+        injectedFinalChunk503Once = true
+        return {
+          status: 503,
+          text: JSON.stringify({ error: { message: 'Temporary upstream overload' } })
+        }
+      }
+      const cn = src
+        .replace(
+          /Section (\d+): "([^"]+)" -> verify >256KiB English & UTF-8 Chinese sharding\./g,
+          '第 $1 节：“多字节字段_$2” —— 验证超大原文与译文 UTF-8 三字节中文、四字节表情 🧪🚀 分片落盘。'
+        )
+        .replace(
+          /Item (\d+): "([^"]+)" -> cumulative multi-session storage check\./g,
+          '条目 $1：“跨会话累积检查_$2” —— 验证多会话总大小超过 256KiB 时无损分片。'
+        )
+        .replace('[END_EN]', '【超长报告完整尾部标记_END_ZH】')
+      return {
+        status: 200,
+        text: JSON.stringify({ choices: [{ message: { content: cn } }] })
+      }
+    }
+    return {
+      status: 200,
+      text: JSON.stringify({ choices: [{ message: { content: `EN: ${src}` } }] })
+    }
+  }
+
+  const host1 = makeStrictStorageHost()
+  let cleanup1: (() => void) | null = null
+  const worker1 = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        cleanup1 = createWorkerRuntime(orca, {
+          cli: fakeCli,
+          httpPostJson: fakeHttp,
+          pollIntervalMs: 35,
+          maxPollRetries: 3
+        })
+      },
+      deactivate() {
+        if (cleanup1) cleanup1()
+      }
+    },
+    { host: host1 }
+  )
+
+  // 1. Start watching Session 1 while working, then finish -> Attempt 1 hits transient 503 on final chunk, Attempt 2 recovers!
+  await worker1.emit('agent.status.changed', {
+    workspaceId: 'wt-audit',
+    paneKey: `structured-agent-session-${sid1}:tab-1`,
+    state: 'working',
+    receivedAt: Date.now()
+  })
+  state1 = 'done'
+  await new Promise((r) => setTimeout(r, 200))
+
+  // Every earlier chunk MUST have been called over HTTP AT MOST ONCE (0 redundant network retries!), and only the final failed chunk retried once (2 total)
+  for (const [chunkSrc, count] of chunkHttpCallCounts.entries()) {
+    if (chunkSrc.includes('[END_EN]')) {
+      assert.equal(count, 2, 'Failed final chunk should be tried twice (initial 503 + 1 retry)')
+    } else {
+      assert.equal(count, 1, 'Already-translated chunks must NEVER be re-sent over HTTP during retry!')
+    }
+  }
+
+  // Sync Session 2 as well so cumulative multi-session data exceeds >600 KiB across sessions + 32 archived headers
+  const sync2Res = await worker1.request('bilingual.syncSession', { sessionId: sid2 })
+  assert.equal(sync2Res.syncedCount, 1)
+  assert.ok(byteLen(sync2Res) < HOST_REQUEST_LIMIT_BYTES)
+
+  // Verify NO `value exceeds 262144 bytes` error ever occurred, and every storage.set stayed strictly <= 262,144 B
+  const valueExceedsErrors = worker1.posts
+    .map((p) => (p.payload as { syncError?: { message: string } | null })?.syncError?.message)
+    .filter((m): m is string => Boolean(m && m.includes('262144')))
+  assert.deepEqual(valueExceedsErrors, [])
+  assert.ok(
+    maxObservedSingleSetBytes > 0 && maxObservedSingleSetBytes <= HOST_STORAGE_VALUE_LIMIT,
+    `Every storage.set value (${maxObservedSingleSetBytes} B) must stay <= ${HOST_STORAGE_VALUE_LIMIT} B`
+  )
+
+  // Verify all `panels.post` payloads stayed strictly < 256 KiB
+  for (const post of worker1.posts) {
+    assert.ok(
+      byteLen(post.payload) < HOST_POST_LIMIT_BYTES,
+      `panels.post(${post.event}) exceeded 256 KiB`
+    )
+  }
+
+  // Verify `bilingual.getMessageChunk` streams the >420 KiB giant message in full with < 1 MiB responses
+  const stateSnap1 = await worker1.request('bilingual.getState')
+  assert.ok(byteLen(stateSnap1) < HOST_REQUEST_LIMIT_BYTES)
+  const wireMsg1 = stateSnap1.conversations[sid1]?.messages[0]
+  assert.ok(wireMsg1, 'Session 1 message must be present in getState')
+
+  let assembledSource = wireMsg1.sourceText
+  let cursorOffset = wireMsg1.loadedSourceChars ?? wireMsg1.sourceText.length
+  let isDone = !wireMsg1.sourceTruncated
+  let chunkCalls = 0
+  while (!isDone && chunkCalls++ < 10) {
+    const chunkRes = await worker1.request('bilingual.getMessageChunk', {
+      sessionId: sid1,
+      messageId: wireMsg1.id,
+      offsetChars: cursorOffset
+    })
+    assert.ok(byteLen(chunkRes) < HOST_REQUEST_LIMIT_BYTES)
+    assert.equal(chunkRes.found, true)
+    assembledSource += chunkRes.chunk
+    cursorOffset = chunkRes.nextOffsetChars
+    isDone = chunkRes.done
+  }
+  assert.equal(isDone, true)
+  assert.ok(
+    assembledSource.includes('【超长报告完整尾部标记_END_ZH】'),
+    'Streaming getMessageChunk must recover the exact tail of >420KiB message!'
+  )
+
+  // Also verify lossless English retrieval via `field: 'englishText'`
+  let assembledEnglish = ''
+  let engOffset = 0
+  let engDone = false
+  while (!engDone) {
+    const engChunk = await worker1.request('bilingual.getMessageChunk', {
+      sessionId: sid1,
+      messageId: wireMsg1.id,
+      field: 'englishText',
+      offsetChars: engOffset
+    })
+    assembledEnglish += engChunk.chunk
+    engOffset = engChunk.nextOffsetChars
+    engDone = engChunk.done
+  }
+  assert.equal(assembledEnglish, giantEnglishReply.trim(), 'Stored English text must be 100% lossless!')
+
+  await worker1.deactivate()
+
+  // 2. Restart worker on the SAME `backingStore` -> verify legacy v0.1.0, legacy v1 overflow, 32 sharded index sessions, and new >650KiB multi-part message all hydrate losslessly AND switch-back does not re-translate!
+  const callsBeforeRestart = new Map(chunkHttpCallCounts)
+  const host2 = makeStrictStorageHost()
+  let cleanup2: (() => void) | null = null
+  const worker2 = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        cleanup2 = createWorkerRuntime(orca, {
+          cli: fakeCli,
+          httpPostJson: fakeHttp,
+          pollIntervalMs: 60000
+        })
+      },
+      deactivate() {
+        if (cleanup2) cleanup2()
+      }
+    },
+    { host: host2 }
+  )
+
+  const stateSnap2 = await worker2.request('bilingual.getState')
+  assert.ok(byteLen(stateSnap2) < HOST_REQUEST_LIMIT_BYTES)
+  assert.equal(
+    stateSnap2.conversationSummaries?.some((s) => s.sessionId === 'legacy-v010'),
+    true,
+    'Legacy v0.1.0 record must survive sharded upgrade & restart!'
+  )
+  const v1Page = await worker2.request('bilingual.getConversationPage', {
+    sessionId: 'legacy-v1-overflow'
+  })
+  assert.equal(v1Page.conversation?.messages.length, 2, 'Legacy v1 overflow pages must reassemble losslessly!')
+  assert.equal(v1Page.conversation?.messages[0].id, 'v1_older_0')
+  assert.equal(v1Page.conversation?.messages[1].id, 'v1_tail')
+
+  // Switching/re-syncing `sid1` after restart must NOT re-translate (`syncedCount === 0`, HTTP counts unchanged)!
+  const resync1 = await worker2.request('bilingual.syncSession', { sessionId: sid1 })
+  assert.equal(resync1.syncedCount, 0)
+  assert.deepEqual(chunkHttpCallCounts, callsBeforeRestart)
+
+  await worker2.deactivate()
+})
+

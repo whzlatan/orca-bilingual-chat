@@ -35,6 +35,8 @@ export type ActiveWorktreeInfo = {
   selector?: string
   cwd?: string
   activeSessionIds: string[]
+  /** Per-session `activity.unread` map from `worktree ps` so Worker detects native tab read transitions (`true -> false`). */
+  unreadBySession?: Record<string, boolean>
 }
 
 export type InstalledPluginRow = {
@@ -425,7 +427,11 @@ export function createOrcaCliAdapter(options?: { modulePath?: string }): OrcaCli
           displayName?: string
           path?: string
           address?: { worktree?: string } | null
-          agents?: { orcaSessionId?: string; updatedAt?: number }[]
+          agents?: {
+            orcaSessionId?: string
+            updatedAt?: number
+            activity?: { unread?: boolean } | null
+          }[]
         }[]
       }>(['worktree', 'ps', '--environment', envName, '--json'], 3500)
 
@@ -433,11 +439,24 @@ export function createOrcaCliAdapter(options?: { modulePath?: string }): OrcaCli
       const active = rows.find((w) => w.isActive)
       if (!active) return null
 
+      const unreadBySession: Record<string, boolean> = {}
       const sortedAgents = [...(active.agents ?? [])]
-        .filter((a): a is { orcaSessionId: string; updatedAt?: number } =>
-          Boolean(a.orcaSessionId)
+        .filter(
+          (
+            a
+          ): a is {
+            orcaSessionId: string
+            updatedAt?: number
+            activity?: { unread?: boolean } | null
+          } => Boolean(a.orcaSessionId)
         )
         .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+
+      for (const ag of sortedAgents) {
+        if (typeof ag.activity?.unread === 'boolean') {
+          unreadBySession[ag.orcaSessionId] = ag.activity.unread
+        }
+      }
 
       return {
         environment: envName,
@@ -445,7 +464,8 @@ export function createOrcaCliAdapter(options?: { modulePath?: string }): OrcaCli
         displayName: active.displayName ?? null,
         selector: active.address?.worktree,
         cwd: envName === 'local' ? active.path : undefined,
-        activeSessionIds: sortedAgents.map((a) => a.orcaSessionId)
+        activeSessionIds: sortedAgents.map((a) => a.orcaSessionId),
+        unreadBySession
       }
     } catch {
       return null
