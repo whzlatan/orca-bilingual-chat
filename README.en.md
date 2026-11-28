@@ -10,22 +10,22 @@
 
 - **Source-Language Isolation for Coding Models**: Write in your native language (Simplified/Traditional Chinese, Japanese, Korean, French, German, Spanish, Russian) in the sidebar and press **Translate & Send** (`Ctrl+Enter` / `Cmd+Enter`). The worker translates prose to English before sending it to Orca Native Chat, aborting immediately if translation fails, times out, or returns empty output.
 - **Byte-for-Byte Code-Block Preservation**: Fenced Markdown code blocks (```` ```...``` ````) are masked locally before calling the translation API and restored verbatim afterward so syntax, indentation, CLI flags, and file paths are never mangled (strings or comments inside fenced code blocks remain unchanged).
-- **Automatic Reply Back-Translation & Sliding-Window Deduplication**: Follows the active workspace and newly created/handed-off chat tabs, reads completed English replies via `orca agent read`, and translates them back using a bounded sequence-overlap cursor (`syncCursor`) that avoids duplicate translations across `--limit` sliding windows while still translating identical short replies in later turns.
-- **Lossless Persistent History & Paged Loading**: Saves full bilingual history in `orca.storage`, automatically shards oversized conversations (`>192 KiB`), and serves byte-budgeted pages well within Orca's `256 KiB` push and `1 MiB` request limits.
+- **Continuous Background Monitoring, Switch-Back Auto-Translation & Deduplication**: Continues monitoring active sessions in the background when you switch tabs or workspaces without hijacking focus; automatically and idempotently back-translates completed replies on tab switch-back, visibility restore, or remount without duplicate translation requests; uses a bounded sequence-overlap cursor (`syncCursor`) across `--limit` sliding windows while still translating identical short replies in later turns.
+- **Lossless `>256 KiB` Sharded History, Retry Reuse & Streamed Viewing**: Shards oversized single bilingual messages, per-session overflow pages, and multi-session indexes strictly within Orca's `262,144`-byte (`256 KiB`) `storage.set` UTF-8 JSON cap (preserving `v0.1.0` histories), reuses already-translated chunks across transient retries, and streams/segments long messages safely within Orca's `256 KiB` push, `1 MiB` request, and `512 KiB` component-tree limits.
 - **Fail-Closed Cross-Agent Prompt Guard**: Registers `agent.prompt.before` with `onError: "deny"` so non-ASCII orchestration prompts are translated to English or blocked on missing credentials, errors, or timeouts.
 
 ---
 
-## Installation
+## Installation & Upgrade
 
 Requires **Orca `>= 1.4.259`** with plugins enabled under `Settings → Plugins`. Releases: <https://github.com/whzlatan/orca-bilingual-chat/releases>
 
 ```bash
-# 1. Inspect requested grants and obtain the approval fingerprint (exits with code 3)
-orca plugin install whzlatan/orca-bilingual-chat@v0.1.0 --json
+# 1. Inspect requested grants and obtain the approval fingerprint for v0.1.1 (exits with code 3)
+orca plugin install whzlatan/orca-bilingual-chat@v0.1.1 --json
 
-# 2. Approve and install using the fingerprint printed by Orca
-orca plugin install whzlatan/orca-bilingual-chat@v0.1.0 --approve <fingerprint> --json
+# 2. Approve and install/upgrade using the fingerprint printed by Orca (existing histories & secrets stay intact)
+orca plugin install whzlatan/orca-bilingual-chat@v0.1.1 --approve <fingerprint> --json
 ```
 
 Installed plugin key: `whzlatan.bilingual-chat` (`local.bilingual-chat` when loaded via `orca plugin dev load`).
@@ -57,7 +57,7 @@ Installed plugin key: `whzlatan.bilingual-chat` (`local.bilingual-chat` when loa
 
 ## Verified Scope & Host Limitations
 
-- **Verified Scope**: Verified on Windows with Orca `1.4.278` / `1.4.280` using `orca plugin validate`, `orca plugin check` (3 offline scenarios, 0 issues, 0 warnings), `orca plugin release-entry`, and `orca plugin test` (11/11 automated worker and panel tests with local stand-ins/synthetic fixtures). Live online Qwen-MT rate-limit behavior and native macOS/Linux desktop runs were not part of this offline test pass.
+- **Verified Scope**: Verified on Windows with Orca `1.4.278` / `1.4.280` using `orca plugin validate`, `orca plugin check` (3 offline scenarios, 0 issues, 0 warnings), `orca plugin release-entry`, and `orca plugin test` (15/15 automated worker and panel tests with local stand-ins/synthetic fixtures, including strict `262,144`-byte storage/IPC caps, background tab completion, and retry chunk reuse). Live online Qwen-MT rate-limit behavior and native macOS/Linux desktop runs were not part of this offline test pass.
 - **Host Limitations (Orca `<= 1.4.280`)**:
   1. **`/bilingual` Slash Skill**: `contributes.skills` is reserved in Orca's manifest v2 spec and is not auto-installed with plugins. Use the 4 built-in entry points above, or optionally create `~/.agents/skills/bilingual/SKILL.md` to resolve `.bilingual-chat` via `orca plugin list --environment local --json` and run `orca plugin open <pluginKey> --panel bilingual-chat --environment local --json`.
   2. **2-Second Hook Timeout (`agent.prompt.before`)**: Orca enforces a hard **2 s** deadline on `*.before` hooks. Because this plugin configures `"onError": "deny"`, cross-agent non-English prompts whose translation exceeds ~1.75–2.0 s are blocked rather than passed untranslated.

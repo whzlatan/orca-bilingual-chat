@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bilingual-chat",
   "name": "双语 Agent 助手 (Bilingual Chat)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "在侧边栏输入源语言，经 Qwen-MT 自动译为纯英文发送给原生 Chat 模型；自动读取模型英文回复译回源语言并持久化保存历史记录。",
   "author": {
     "name": "whzlatan",
