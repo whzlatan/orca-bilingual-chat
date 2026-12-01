@@ -27,12 +27,17 @@ import {
   Tabs,
   Text,
   Textarea,
+  type HostError,
   type PanelContext,
+  type PluginRequestArgs,
+  type PluginRequestOutput,
+  type PluginRequests,
   type ReadonlyAtom
 } from 'orca'
 import {
   stripUndefined,
   type BilingualMessage,
+  type BotHandoffPayload,
   type ConversationRecord,
   type ConversationSummary,
   type SessionSummary,
@@ -44,14 +49,16 @@ const selectedSessionId = atom<string>('new')
 const autoFollowTabAtom = atom('autoFollowTab', true, { persist: 'plugin' })
 const selectedNewAgent = atom('selectedNewAgent', 'claude', { persist: 'plugin' })
 
-// Legacy workspace-wide draft atom kept solely for one-time non-destructive upgrade migration
+// Legacy workspace-persisted draft atoms kept solely for one-time non-destructive upgrade migration;
+// live keystrokes write ONLY to in-memory `draftsMemoryAtom` and flush coalesced batches to the
+// worker's temporary draft cache file (`drafts-cache-v1.json`) to eliminate `[frame] rate_limited` errors.
 const legacyDraftInputAtom = atom('draftInput', '', { persist: 'workspace' })
-// Per-session draft dictionary so switching tabs never mixes unsent input across sessions
-const draftsBySessionAtom = atom<Record<string, string>>(
+const legacyDraftsBySessionAtom = atom<Record<string, string>>(
   'draftsBySessionV2',
   {},
   { persist: 'workspace' }
 )
+const draftsMemoryAtom = atom<Record<string, string>>({})
 
 const sessionsAtom = atom<SessionSummary[]>([])
 const conversationsAtom = atom<Record<string, ConversationRecord>>({})
@@ -63,11 +70,13 @@ const configAtom = atom<TranslatorConfigView | null>(null)
 
 const loadingInitialAtom = atom<boolean>(true)
 const sendingSessionIdsAtom = atom<string[]>([])
+const copyingBotSessionIdsAtom = atom<string[]>([])
+const botHandoffsBySessionAtom = atom<Record<string, BotHandoffPayload>>({})
 const loadingPageSessionIdsAtom = atom<string[]>([])
 const loadingMessageKeysAtom = atom<string[]>([])
 const messageSectionIndexAtom = atom<Record<string, number>>({})
-const volatileDraftTickAtom = atom<number>(0)
 const syncingAtom = atom<boolean>(false)
+const backfillingSessionIdsAtom = atom<string[]>([])
 const errorBannerAtom = atom<string>('')
 const warningBannerAtom = atom<string>('')
 const infoBannerAtom = atom<string>('')
@@ -81,11 +90,16 @@ const testingApiAtom = atom<boolean>(false)
 
 const inFlightAutoSyncSessionIds = new Set<string>()
 const autoHydratedMessageKeys = new Set<string>()
-const volatileLargeDrafts = new Map<string, string>()
+const dirtyDraftUpdates = new Map<string, string>()
+let draftFlushTimer: ReturnType<typeof setTimeout> | null = null
+let flushingDraftsPromise: Promise<void> | null = null
 let panelVisibleAtomRef: ReadonlyAtom<boolean> | null = null
+let panelSignalRef: AbortSignal | null = null
 let lastObservedPanelVisible = true
+let lastStateUpdatedAtMs = 0
 
-const MAX_PERSISTED_WORKSPACE_DRAFT_BYTES = 196 * 1024
+const DRAFT_FLUSH_DEBOUNCE_MS = 500
+const MAX_DRAFT_BATCH_REQUEST_BYTES = 512 * 1024
 // Orca declarative UI enforces maxDocumentLength = 65,536 per <Markdown> and maxTreeBytes = 524,288 per render
 const MAX_MARKDOWN_NODE_CHARS = 48_000
 const MAX_SINGLE_MESSAGE_RENDER_BYTES = 240 * 1024
@@ -167,54 +181,199 @@ function splitMessageIntoRenderSections(
   return splitMarkdownIntoSafeNodes(text, approxCharsPerSection)
 }
 
-function getSessionDraft(sid: string): string {
-  read(volatileDraftTickAtom)
-  if (volatileLargeDrafts.has(sid)) {
-    return volatileLargeDrafts.get(sid) ?? ''
+function isRateLimitedHostError(err: unknown): err is HostError {
+  if (!err) return false
+  if (
+    typeof err === 'object' &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'rate_limited'
+  ) {
+    return true
   }
-  return read(draftsBySessionAtom)[sid] ?? ''
+  const msg = err instanceof Error ? err.message : String(err)
+  return /\brate_limited\b|请求过多|too many requests/i.test(msg)
 }
 
-function setSessionDraft(sid: string, value: string): void {
-  const current = { ...read(draftsBySessionAtom) }
+function isUnknownMethodHostError(err: unknown): boolean {
+  if (!err) return false
+  if (
+    typeof err === 'object' &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'unknown_method'
+  ) {
+    return true
+  }
+  const msg = err instanceof Error ? err.message : String(err)
+  return /\bunknown_method\b/i.test(msg)
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/**
+ * Calls `plugin.request` and honors `HostError.retryAfterMs` on `rate_limited` (`请求过多`)
+ * so session-switch syncs and page loads never silently drop under transient IPC pressure.
+ */
+async function requestWithRateLimitRetry<K extends keyof PluginRequests>(
+  name: K,
+  ...args: PluginRequestArgs<K>
+): Promise<PluginRequestOutput<K>> {
+  const maxRetries = 3
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await plugin.request(name, ...args)
+    } catch (err) {
+      if (!isRateLimitedHostError(err) || attempt >= maxRetries || panelSignalRef?.aborted) {
+        throw err
+      }
+      const rawRetry =
+        typeof err.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs)
+          ? err.retryAfterMs
+          : 350 * Math.pow(2, attempt)
+      const delayMs = Math.min(Math.max(Math.ceil(rawRetry), 20), 10_000)
+      const ok = await sleepWithAbort(delayMs, panelSignalRef)
+      if (!ok) {
+        throw err
+      }
+    }
+  }
+}
+
+function cancelDraftFlushTimer(): void {
+  if (draftFlushTimer !== null) {
+    clearTimeout(draftFlushTimer)
+    draftFlushTimer = null
+  }
+}
+
+async function flushDraftsToWorker(): Promise<void> {
+  cancelDraftFlushTimer()
+  if (dirtyDraftUpdates.size === 0 || panelSignalRef?.aborted) return
+  if (flushingDraftsPromise) {
+    return flushingDraftsPromise
+  }
+
+  const snapshotEntries = Array.from(dirtyDraftUpdates.entries())
+  dirtyDraftUpdates.clear()
+
+  const restoreUnsent = (entries: readonly [string, string][]) => {
+    for (const [sid, text] of entries) {
+      if (!dirtyDraftUpdates.has(sid)) {
+        dirtyDraftUpdates.set(sid, text)
+      }
+    }
+  }
+
+  flushingDraftsPromise = (async () => {
+    let idx = 0
+    while (idx < snapshotEntries.length) {
+      if (panelSignalRef?.aborted) {
+        restoreUnsent(snapshotEntries.slice(idx))
+        return
+      }
+      const batch: Record<string, string> = {}
+      const batchPairs: [string, string][] = []
+      let batchBytes = 16
+      while (idx < snapshotEntries.length) {
+        const [sid, val] = snapshotEntries[idx]
+        const itemBytes = sid.length + estimateStringUtf8Bytes(val) + 12
+        if (batchPairs.length > 0 && batchBytes + itemBytes > MAX_DRAFT_BATCH_REQUEST_BYTES) {
+          break
+        }
+        batch[sid] = val
+        batchPairs.push([sid, val])
+        batchBytes += itemBytes
+        idx += 1
+        if (batchBytes >= MAX_DRAFT_BATCH_REQUEST_BYTES) {
+          break
+        }
+      }
+
+      try {
+        await requestWithRateLimitRetry('bilingual.saveDrafts', { updates: batch })
+      } catch (err) {
+        if (isUnknownMethodHostError(err)) {
+          // Stand-in unit test mockHosts without `bilingual.saveDrafts` keep drafts in memory cleanly
+          return
+        }
+        restoreUnsent([...batchPairs, ...snapshotEntries.slice(idx)])
+        if (!panelSignalRef?.aborted) {
+          const retryMs =
+            isRateLimitedHostError(err) && typeof err.retryAfterMs === 'number'
+              ? Math.min(Math.max(Math.ceil(err.retryAfterMs), 100), 10_000)
+              : 800
+          scheduleDraftFlush(retryMs)
+        }
+        return
+      }
+    }
+  })().finally(() => {
+    flushingDraftsPromise = null
+    if (dirtyDraftUpdates.size > 0 && !panelSignalRef?.aborted && draftFlushTimer === null) {
+      scheduleDraftFlush(DRAFT_FLUSH_DEBOUNCE_MS)
+    }
+  })
+
+  return flushingDraftsPromise
+}
+
+function scheduleDraftFlush(delayMs = DRAFT_FLUSH_DEBOUNCE_MS): void {
+  cancelDraftFlushTimer()
+  if (dirtyDraftUpdates.size === 0 || panelSignalRef?.aborted) return
+  draftFlushTimer = setTimeout(() => {
+    draftFlushTimer = null
+    void flushDraftsToWorker()
+  }, delayMs)
+}
+
+function getSessionDraft(sid: string): string {
+  return read(draftsMemoryAtom)[sid] ?? ''
+}
+
+function setSessionDraft(
+  sid: string,
+  value: string,
+  options?: { flushNow?: boolean; skipWorkerSync?: boolean }
+): void {
+  const current = { ...read(draftsMemoryAtom) }
   if (!value) {
-    const hadVolatile = volatileLargeDrafts.delete(sid)
     if (sid in current) {
       delete current[sid]
-      set(draftsBySessionAtom, current)
-    } else if (hadVolatile) {
-      set(volatileDraftTickAtom, read(volatileDraftTickAtom) + 1)
+      set(draftsMemoryAtom, current)
     }
+  } else {
+    current[sid] = value
+    const keys = Object.keys(current)
+    if (keys.length > 80) {
+      const evictKey = keys.find((k) => k !== sid)
+      if (evictKey) delete current[evictKey]
+    }
+    set(draftsMemoryAtom, current)
+  }
+
+  if (options?.skipWorkerSync) {
+    dirtyDraftUpdates.delete(sid)
     return
   }
 
-  volatileLargeDrafts.delete(sid)
-  current[sid] = value
-  const keys = Object.keys(current)
-  if (keys.length > 60) {
-    delete current[keys[0]]
+  dirtyDraftUpdates.set(sid, value)
+  if (options?.flushNow) {
+    void flushDraftsToWorker()
+  } else {
+    scheduleDraftFlush(DRAFT_FLUSH_DEBOUNCE_MS)
   }
-
-  while (
-    Object.keys(current).length > 1 &&
-    estimateDraftMapBytes(current) > MAX_PERSISTED_WORKSPACE_DRAFT_BYTES
-  ) {
-    const otherKey = Object.keys(current).find((k) => k !== sid)
-    if (!otherKey) break
-    volatileLargeDrafts.set(otherKey, current[otherKey])
-    delete current[otherKey]
-  }
-
-  if (estimateDraftMapBytes(current) > MAX_PERSISTED_WORKSPACE_DRAFT_BYTES) {
-    // Keep >196 KiB single draft lossless in panel memory without overflowing Orca's 256 KiB persisted atom cap
-    delete current[sid]
-    volatileLargeDrafts.set(sid, value)
-    set(draftsBySessionAtom, current)
-    set(volatileDraftTickAtom, read(volatileDraftTickAtom) + 1)
-    return
-  }
-
-  set(draftsBySessionAtom, current)
 }
 
 function upsertConversationSummary(conv: ConversationRecord): void {
@@ -309,7 +468,7 @@ async function hydrateTruncatedMessage(
       if (!conv || !targetMsg || !targetMsg.sourceTruncated) break
 
       const offset = targetMsg.loadedSourceChars ?? targetMsg.sourceText.length
-      const res = await plugin.request('bilingual.getMessageChunk', {
+      const res = await requestWithRateLimitRetry('bilingual.getMessageChunk', {
         sessionId: sid,
         messageId,
         offsetChars: offset
@@ -389,7 +548,7 @@ async function ensureConversationWindowLoaded(sid: string): Promise<void> {
   if (read(loadingPageSessionIdsAtom).includes(sid)) return
   set(loadingPageSessionIdsAtom, [...read(loadingPageSessionIdsAtom), sid])
   try {
-    const res = await plugin.request('bilingual.getConversationPage', { sessionId: sid })
+    const res = await requestWithRateLimitRetry('bilingual.getConversationPage', { sessionId: sid })
     if (res.conversation) {
       set(conversationsAtom, {
         ...read(conversationsAtom),
@@ -415,7 +574,7 @@ async function handleLoadEarlierMessages(sid: string): Promise<void> {
   set(loadingPageSessionIdsAtom, [...read(loadingPageSessionIdsAtom), sid])
   set(errorBannerAtom, '')
   try {
-    const res = await plugin.request('bilingual.getConversationPage', {
+    const res = await requestWithRateLimitRetry('bilingual.getConversationPage', {
       sessionId: sid,
       beforeIndex: beforeIdx
     })
@@ -454,11 +613,10 @@ function triggerAutoSyncForSession(sid: string): void {
   if (!sid || sid === 'new' || inFlightAutoSyncSessionIds.has(sid)) return
   inFlightAutoSyncSessionIds.add(sid)
   const sess = read(sessionsAtom).find((s) => s.orcaSessionId === sid)
-  void plugin
-    .request(
-      'bilingual.syncSession',
-      stripUndefined({ sessionId: sid, environment: sess?.environment })
-    )
+  void requestWithRateLimitRetry(
+    'bilingual.syncSession',
+    stripUndefined({ sessionId: sid, environment: sess?.environment })
+  )
     .then((res) => {
       if (res.conversation) {
         set(conversationsAtom, {
@@ -471,13 +629,20 @@ function triggerAutoSyncForSession(sid: string): void {
         }
       }
     })
-    .catch(() => undefined)
+    .catch((err) => {
+      if (!panelSignalRef?.aborted && read(selectedSessionId) === sid) {
+        set(errorBannerAtom, err instanceof Error ? err.message : String(err))
+      }
+    })
     .finally(() => {
       inFlightAutoSyncSessionIds.delete(sid)
     })
 }
 
 function selectAndSyncSession(sid: string): void {
+  if (dirtyDraftUpdates.size > 0) {
+    void flushDraftsToWorker()
+  }
   set(selectedSessionId, sid)
   set(errorBannerAtom, '')
   set(infoBannerAtom, '')
@@ -491,7 +656,7 @@ function selectAndSyncSession(sid: string): void {
 async function loadInitialState(): Promise<void> {
   set(loadingInitialAtom, true)
   try {
-    const snap = await plugin.request('bilingual.getState')
+    const snap = await requestWithRateLimitRetry('bilingual.getState')
     set(sessionsAtom, snap.sessions)
     set(conversationsAtom, snap.conversations)
     if (snap.conversationSummaries) {
@@ -526,6 +691,14 @@ async function loadInitialState(): Promise<void> {
     const initialTarget = snap.focusedSessionId ?? 'new'
     set(selectedSessionId, initialTarget)
 
+    // Hydrate cached drafts from worker's temporary draft cache file, preserving any in-memory/migrated drafts
+    if (snap.drafts && Object.keys(snap.drafts).length > 0) {
+      set(draftsMemoryAtom, {
+        ...snap.drafts,
+        ...read(draftsMemoryAtom)
+      })
+    }
+
     // Migrate any non-empty legacy workspace draft into the initial session's draft slot once
     const legacyDraft = read(legacyDraftInputAtom)
     if (legacyDraft) {
@@ -533,6 +706,9 @@ async function loadInitialState(): Promise<void> {
         setSessionDraft(initialTarget, legacyDraft)
       }
       set(legacyDraftInputAtom, '')
+    }
+    if (dirtyDraftUpdates.size > 0) {
+      void flushDraftsToWorker()
     }
 
     if (initialTarget !== 'new') {
@@ -552,7 +728,7 @@ async function refreshSessionsAndSync(): Promise<void> {
   set(errorBannerAtom, '')
   try {
     const cur = read(selectedSessionId)
-    const res = await plugin.request(
+    const res = await requestWithRateLimitRetry(
       'bilingual.refreshSessions',
       stripUndefined({
         syncSessionId: cur !== 'new' ? cur : undefined
@@ -567,7 +743,7 @@ async function refreshSessionsAndSync(): Promise<void> {
     if (res.syncedNewReplies > 0) {
       const targetSid = read(selectedSessionId)
       if (targetSid !== 'new') {
-        const page = await plugin.request('bilingual.getConversationPage', {
+        const page = await requestWithRateLimitRetry('bilingual.getConversationPage', {
           sessionId: targetSid
         })
         if (page.conversation) {
@@ -595,7 +771,7 @@ async function manualSyncCurrentSession(): Promise<void> {
   set(infoBannerAtom, '')
   try {
     const sess = read(sessionsAtom).find((s) => s.orcaSessionId === sid)
-    const res = await plugin.request(
+    const res = await requestWithRateLimitRetry(
       'bilingual.syncSession',
       stripUndefined({
         sessionId: sid,
@@ -608,6 +784,9 @@ async function manualSyncCurrentSession(): Promise<void> {
         [sid]: mergeUpdatedWindow(read(conversationsAtom)[sid], res.conversation)
       })
       upsertConversationSummary(res.conversation)
+      if (read(selectedSessionId) === sid) {
+        void maybeAutoHydrateVisibleConversation(sid)
+      }
     }
     if (res.syncedCount > 0) {
       set(infoBannerAtom, `已读取并翻译 ${res.syncedCount} 条英文回复`)
@@ -620,6 +799,68 @@ async function manualSyncCurrentSession(): Promise<void> {
     set(errorBannerAtom, err instanceof Error ? err.message : String(err))
   } finally {
     set(syncingAtom, false)
+  }
+}
+
+/**
+ * Explicit "对比补译": reads the current session's latest 100 entries (`orca agent read --limit 100`),
+ * idempotently compares them against stored translated records, skips any still-streaming tail reply,
+ * and backfills all untranslated completed assistant replies.
+ */
+async function handleBackfillCurrentSession(): Promise<void> {
+  const sid = read(selectedSessionId)
+  if (!sid || sid === 'new' || read(backfillingSessionIdsAtom).includes(sid)) return
+
+  set(backfillingSessionIdsAtom, [...read(backfillingSessionIdsAtom), sid])
+  set(errorBannerAtom, '')
+  set(infoBannerAtom, '')
+  try {
+    const sess = read(sessionsAtom).find((s) => s.orcaSessionId === sid)
+    const res = await requestWithRateLimitRetry(
+      'bilingual.syncSession',
+      stripUndefined({
+        sessionId: sid,
+        environment: sess?.environment,
+        mode: 'backfill' as const
+      }),
+      { timeoutMs: 90000 }
+    )
+    if (res.conversation) {
+      set(conversationsAtom, {
+        ...read(conversationsAtom),
+        [sid]: mergeUpdatedWindow(read(conversationsAtom)[sid], res.conversation)
+      })
+      upsertConversationSummary(res.conversation)
+      if (read(selectedSessionId) === sid) {
+        void maybeAutoHydrateVisibleConversation(sid)
+      }
+    }
+    if (read(selectedSessionId) === sid) {
+      if (res.syncedCount > 0) {
+        set(
+          infoBannerAtom,
+          res.skippedStreamingTail
+            ? `对比补译完成：已补译 ${res.syncedCount} 条未翻译回复（末尾仍在流式输出的回复将在完成后自动回译）`
+            : `对比补译完成：已补译 ${res.syncedCount} 条未翻译回复`
+        )
+      } else if (res.skippedStreamingTail || res.sessionState === 'working') {
+        set(
+          infoBannerAtom,
+          '对比补译完成：没有需要补译的已完成回复（末尾仍在流式输出的回复已跳过，完成后自动回译）'
+        )
+      } else {
+        set(infoBannerAtom, '对比补译完成：最近 100 条记录中没有需要补译的回复')
+      }
+    }
+  } catch (err) {
+    if (read(selectedSessionId) === sid) {
+      set(errorBannerAtom, `对比补译失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  } finally {
+    set(
+      backfillingSessionIdsAtom,
+      read(backfillingSessionIdsAtom).filter((id) => id !== sid)
+    )
   }
 }
 
@@ -643,18 +884,45 @@ async function handleSend(): Promise<void> {
       }),
       { timeoutMs: 60000 }
     )
-    // Clear only the originating session's draft, preserving drafts in any session the user switched to
-    setSessionDraft(targetSid, '')
+    set(sessionsAtom, res.sessions)
+
+    if (res.mode === 'bot_handoff' && res.botHandoff) {
+      // Bot session handoff: preserve user draft, flush it to cache file, do NOT fabricate sent history, display & copy pure English
+      void flushDraftsToWorker()
+      set(botHandoffsBySessionAtom, {
+        ...read(botHandoffsBySessionAtom),
+        [targetSid]: res.botHandoff
+      })
+      if (res.conversation) {
+        set(conversationsAtom, {
+          ...read(conversationsAtom),
+          [res.sessionId]: mergeUpdatedWindow(read(conversationsAtom)[res.sessionId], res.conversation)
+        })
+      }
+      if (read(selectedSessionId) === targetSid) {
+        set(
+          infoBannerAtom,
+          res.botHandoff.copied
+            ? '已译为纯英文并复制到剪贴板：请切到原生 Bot 输入框粘贴发送（草稿已保留，Bot 回复将自动译回母语）'
+            : '已译为纯英文：请点击下方“一键复制纯英文译文”或手动复制后粘贴到原生 Bot 输入框发送（草稿已保留）'
+        )
+      }
+      return
+    }
+
+    // Clear only the originating session's draft (worker already cleared its draft cache entry), preserving drafts in other sessions
+    setSessionDraft(targetSid, '', { skipWorkerSync: true })
     // Only switch active session if the user has NOT manually switched away while send was in-flight
     if (read(selectedSessionId) === targetSid) {
       set(selectedSessionId, res.sessionId)
     }
-    set(sessionsAtom, res.sessions)
-    set(conversationsAtom, {
-      ...read(conversationsAtom),
-      [res.sessionId]: mergeUpdatedWindow(read(conversationsAtom)[res.sessionId], res.conversation)
-    })
-    upsertConversationSummary(res.conversation)
+    if (res.conversation) {
+      set(conversationsAtom, {
+        ...read(conversationsAtom),
+        [res.sessionId]: mergeUpdatedWindow(read(conversationsAtom)[res.sessionId], res.conversation)
+      })
+      upsertConversationSummary(res.conversation)
+    }
   } catch (err) {
     set(
       errorBannerAtom,
@@ -666,6 +934,50 @@ async function handleSend(): Promise<void> {
       read(sendingSessionIdsAtom).filter((id) => id !== targetSid)
     )
   }
+}
+
+async function handleCopyBotHandoff(sid: string): Promise<void> {
+  const handoff = read(botHandoffsBySessionAtom)[sid]
+  if (!handoff || read(copyingBotSessionIdsAtom).includes(sid)) return
+
+  set(copyingBotSessionIdsAtom, [...read(copyingBotSessionIdsAtom), sid])
+  set(errorBannerAtom, '')
+  set(infoBannerAtom, '')
+  try {
+    const res = await plugin.request('bilingual.copyText', {
+      sessionId: sid,
+      text: handoff.englishText
+    })
+    set(botHandoffsBySessionAtom, {
+      ...read(botHandoffsBySessionAtom),
+      [sid]: stripUndefined({
+        ...handoff,
+        copied: res.copied,
+        copyError: res.copied ? undefined : res.error
+      })
+    })
+    if (res.copied) {
+      set(infoBannerAtom, '已复制纯英文译文，请切到原生 Bot 输入框按 Ctrl+V 粘贴发送')
+    } else {
+      set(
+        errorBannerAtom,
+        res.error || '系统剪贴板暂不可用，请直接在下方纯英文译文框内全选复制（Ctrl+A / Ctrl+C）'
+      )
+    }
+  } catch (err) {
+    set(errorBannerAtom, err instanceof Error ? err.message : String(err))
+  } finally {
+    set(
+      copyingBotSessionIdsAtom,
+      read(copyingBotSessionIdsAtom).filter((id) => id !== sid)
+    )
+  }
+}
+
+function dismissBotHandoff(sid: string): void {
+  const next = { ...read(botHandoffsBySessionAtom) }
+  delete next[sid]
+  set(botHandoffsBySessionAtom, next)
 }
 
 async function handleDeleteHistory(sid: string): Promise<void> {
@@ -760,22 +1072,51 @@ async function handleTestApi(): Promise<void> {
 
 export function setup(ctx: PanelContext): void {
   panelVisibleAtomRef = ctx.visible
+  panelSignalRef = ctx.signal
   lastObservedPanelVisible = read(ctx.visible)
+  lastStateUpdatedAtMs = 0
+  cancelDraftFlushTimer()
+  dirtyDraftUpdates.clear()
+  flushingDraftsPromise = null
   inFlightAutoSyncSessionIds.clear()
   autoHydratedMessageKeys.clear()
-  volatileLargeDrafts.clear()
+  set(botHandoffsBySessionAtom, {})
+  set(copyingBotSessionIdsAtom, [])
+  set(backfillingSessionIdsAtom, [])
+
+  // Non-destructively migrate any legacy workspace-persisted `draftsBySessionV2` into in-memory + worker draft cache once,
+  // clearing the persisted workspace atom immediately so typing never hits Orca's 256 KiB / rate-limited workspace storage.
+  const legacyMap = read(legacyDraftsBySessionAtom)
+  const migratedDrafts: Record<string, string> = {}
+  if (legacyMap && typeof legacyMap === 'object' && Object.keys(legacyMap).length > 0) {
+    for (const [k, v] of Object.entries(legacyMap)) {
+      if (k && typeof v === 'string' && v) {
+        migratedDrafts[k] = v
+        dirtyDraftUpdates.set(k, v)
+      }
+    }
+    set(legacyDraftsBySessionAtom, {})
+  }
+  set(draftsMemoryAtom, migratedDrafts)
 
   ctx.subscriptions.push({
     dispose() {
+      cancelDraftFlushTimer()
+      if (dirtyDraftUpdates.size > 0) {
+        const finalPatch = Object.fromEntries(dirtyDraftUpdates.entries())
+        dirtyDraftUpdates.clear()
+        void plugin.request('bilingual.saveDrafts', { updates: finalPatch }).catch(() => undefined)
+      }
       panelVisibleAtomRef = null
+      panelSignalRef = null
       inFlightAutoSyncSessionIds.clear()
       autoHydratedMessageKeys.clear()
-      volatileLargeDrafts.clear()
     }
   })
 
   ctx.subscriptions.push(
     plugin.on('bilingual.stateUpdated', (payload) => {
+      lastStateUpdatedAtMs = Date.now()
       const prevWsKey = read(focusedWorkspaceKeyAtom)
       if (payload.conversations) {
         const merged = { ...read(conversationsAtom) }
@@ -845,14 +1186,17 @@ export function setup(ctx: PanelContext): void {
 
   ctx.subscriptions.push(
     on('workspace.changed', () => {
-      void plugin
-        .request('bilingual.refreshSessions')
+      // Skip redundant panel-initiated refresh if the worker's own `workspace.changed` broadcast just landed
+      if (Date.now() - lastStateUpdatedAtMs < 150) {
+        return
+      }
+      void requestWithRateLimitRetry('bilingual.refreshSessions')
         .then((res) => {
           set(sessionsAtom, res.sessions)
           set(focusedWorkspaceKeyAtom, res.focusedWorkspaceKey)
           set(focusedWorkspaceNameAtom, res.focusedWorkspaceName)
           if (read(autoFollowTabAtom) && read(sendingSessionIdsAtom).length === 0) {
-            selectAndSyncSession(res.focusedSessionId ?? 'new')
+            selectAndSyncSession(res.autoSwitchSessionId ?? res.focusedSessionId ?? 'new')
           }
         })
         .catch(() => undefined)
@@ -978,6 +1322,7 @@ function renderChatTab() {
   const isSendingCurrent = read(sendingSessionIdsAtom).includes(currentSid)
   const isLoadingPage = read(loadingPageSessionIdsAtom).includes(currentSid)
   const isSyncing = read(syncingAtom)
+  const isBackfilling = currentSid !== 'new' && read(backfillingSessionIdsAtom).includes(currentSid)
   const activePollingIds = read(activePollingIdsAtom)
   const cfg = read(configAtom)
 
@@ -987,12 +1332,13 @@ function renderChatTab() {
     { value: 'new', label: '➕ 新建纯英文原生 Chat 会话' },
     ...sessions.map((s) => {
       const prefix = s.isFocusedWorkspace ? '★ ' : ''
+      const botPrefix = s.isBot ? '🤖 Bot · ' : ''
       const envTag = s.environment !== 'local' ? `@${s.environment}` : ''
       const stateTag = s.state === 'working' ? '⏳' : ''
       const shortTitle = s.title.length > 22 ? `${s.title.slice(0, 22)}…` : s.title
       return {
         value: s.orcaSessionId,
-        label: `${prefix}[${s.agent}${envTag} · ${s.workspace}] ${stateTag}${shortTitle}`
+        label: `${prefix}[${botPrefix}${s.agent}${envTag} · ${s.workspace}] ${stateTag}${shortTitle}`
       }
     })
   ]
@@ -1085,6 +1431,7 @@ function renderChatTab() {
                   tone={selected ? 'accent' : 'neutral'}
                   onPress={() => selectAndSyncSession(tabSess.orcaSessionId)}
                 >
+                  {tabSess.isBot ? '🤖 ' : ''}
                   {tabSess.agent}: {shortLabel}
                 </Button>
               )
@@ -1144,16 +1491,33 @@ function renderChatTab() {
 
       <Separator />
 
-      <Row justify="between" align="center">
+      <Row justify="between" align="center" wrap>
         <Text size="xs" weight="semibold" muted>
           对话输出与历史 {totalCount > 0 ? `(${totalCount} 条)` : ''}
         </Text>
-        {isModelWorking ? (
-          <Row gap="xs" align="center">
-            <Spinner label="模型英文推理中" labelHidden />
-            <Badge tone="warning">英文推理中，完成后自动回译…</Badge>
-          </Row>
-        ) : null}
+        <Row gap="xs" align="center" wrap>
+          {isModelWorking ? (
+            <Row gap="xs" align="center">
+              <Spinner label="模型英文推理中" labelHidden />
+              <Badge tone="warning">英文推理中，完成后自动回译…</Badge>
+            </Row>
+          ) : null}
+          {currentSid !== 'new' ? (
+            <Row gap="xs" align="center">
+              {isBackfilling ? <Spinner label="正在对比补译最近 100 条记录…" labelHidden /> : null}
+              <Button
+                size="xs"
+                variant="outline"
+                icon="search"
+                tooltip="读取当前会话最近 100 条记录，与插件已翻译历史幂等对比并补译所有未翻译的已完成回复"
+                disabled={isBackfilling || isSyncing}
+                onPress={handleBackfillCurrentSession}
+              >
+                {isBackfilling ? '对比补译中…' : '对比补译'}
+              </Button>
+            </Row>
+          ) : null}
+        </Row>
       </Row>
 
       {isLoadingPage && (!currentConv || currentConv.messages.length === 0) ? (
@@ -1166,16 +1530,20 @@ function renderChatTab() {
       ) : !currentConv || currentConv.messages.length === 0 ? (
         <Box padding="md" border radius="md" background="muted">
           <EmptyState
-            icon="globe"
+            icon={liveSession?.isBot ? 'bot' : 'globe'}
             title={
               currentSid === 'new'
                 ? '准备就绪：纯英文隔离对话'
-                : '暂无记录（点击右上角下载图标可翻译已有回复）'
+                : liveSession?.isBot
+                  ? 'Bot 会话：译后粘贴交接 + 自动回译'
+                  : '暂无记录（点击右上角下载图标可翻译已有回复）'
             }
             description={
               currentSid === 'new'
                 ? '在下方输入内容并点击发送，插件会先用 Qwen-MT 译为纯英文再拉起原生 Chat，模型全程 0% 接触源语言。'
-                : '在下方继续输入追问即可直接投递到当前标签页。'
+                : liveSession?.isBot
+                  ? '当前 Orca 暂未向插件开放 Bot 普通人类对话直发接口。在下方输入母语点击按钮，插件会先译为纯英文并复制供你粘贴到原生 Bot 输入框发送；Bot 回复英文后将在此自动译回母语。'
+                  : '在下方继续输入追问即可直接投递到当前标签页。'
             }
           />
         </Box>
@@ -1200,11 +1568,91 @@ function renderChatTab() {
         </Box>
       )}
 
+      {(() => {
+        const handoff = currentSid !== 'new' ? read(botHandoffsBySessionAtom)[currentSid] : undefined
+        if (!handoff) return null
+        const isCopying = read(copyingBotSessionIdsAtom).includes(currentSid)
+        const previewLimit = 15_800
+        const isPreviewCapped =
+          Boolean(handoff.englishTruncated) || handoff.englishText.length > previewLimit
+        const safePreview =
+          handoff.englishText.length > previewLimit
+            ? `${handoff.englishText.slice(0, previewLimit)}\n…`
+            : handoff.englishText
+        const targetLabel = handoff.botName ? `Bot「${handoff.botName}」` : '当前 Bot 会话'
+
+        return (
+          <Box padding="sm" gap="xs" border="accent" radius="md" background="card">
+            <Row justify="between" align="center" wrap>
+              <Row gap="xs" align="center">
+                <Badge tone="accent">Bot 译文交接</Badge>
+                <Badge tone={handoff.copied ? 'success' : 'warning'}>
+                  {handoff.copied ? '已复制到剪贴板' : '待复制'}
+                </Badge>
+              </Row>
+              <RelativeTime at={handoff.createdAt} format="short" muted />
+            </Row>
+            <Text size="xs">
+              当前宿主暂未开放 {targetLabel} 的普通人类对话直发接口（本消息未假装发送、未写入已发历史，也不会降级为 status/question/handoff 编排请求）。请切到原生 Bot 输入框按 Ctrl+V 粘贴发送；发送后本面板会自动把 Bot 的英文回复译回母语。
+            </Text>
+            {handoff.copyError ? (
+              <Text size="xs" tone="warning">
+                自动复制提示：{handoff.copyError}
+              </Text>
+            ) : null}
+            <Textarea
+              label={
+                isPreviewCapped
+                  ? '纯英文译文预览（超长内容点击下方“一键复制纯英文译文”可无损复制全文）'
+                  : '纯英文译文（可直接全选复制或点击下方按钮一键复制）'
+              }
+              rows={4}
+              value={safePreview}
+            />
+            <Row justify="between" align="center" wrap>
+              <Row gap="xs" wrap>
+                <Button
+                  size="xs"
+                  tone="accent"
+                  icon="copy"
+                  disabled={isCopying}
+                  onPress={() => handleCopyBotHandoff(currentSid)}
+                >
+                  {isCopying ? '正在复制…' : '一键复制纯英文译文'}
+                </Button>
+                {draft ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    icon="delete"
+                    onPress={() => setSessionDraft(currentSid, '', { flushNow: true })}
+                  >
+                    清空输入草稿
+                  </Button>
+                ) : null}
+              </Row>
+              <Button
+                size="xs"
+                variant="ghost"
+                icon="close"
+                onPress={() => dismissBotHandoff(currentSid)}
+              >
+                收起译文卡片
+              </Button>
+            </Row>
+          </Box>
+        )
+      })()}
+
       <Separator />
 
       <Textarea
         label="输入内容"
-        placeholder="在这里输入需求（支持代码块 ``` 保护）… 按 Ctrl+Enter 或点击下方“翻译并发送”"
+        placeholder={
+          liveSession?.isBot
+            ? '在这里输入给 Bot 的内容（支持代码块 ``` 保护）… 按 Ctrl+Enter 生成纯英文译文并复制'
+            : '在这里输入需求（支持代码块 ``` 保护）… 按 Ctrl+Enter 或点击下方“翻译并发送”'
+        }
         rows={4}
         value={draft}
         disabled={isSendingCurrent}
@@ -1217,11 +1665,17 @@ function renderChatTab() {
       <Row justify="between" align="center" wrap>
         <Button
           tone="accent"
-          icon="play"
+          icon={liveSession?.isBot ? 'copy' : 'play'}
           disabled={isSendingCurrent || !draft.trim()}
           onPress={handleSend}
         >
-          {isSendingCurrent ? '正在译为英文并发送…' : '翻译并发送'}
+          {liveSession?.isBot
+            ? isSendingCurrent
+              ? '正在译为纯英文…'
+              : '译为英文并复制（交接原生输入框）'
+            : isSendingCurrent
+              ? '正在译为英文并发送…'
+              : '翻译并发送'}
         </Button>
         {currentSid !== 'new' && (currentConv || currentSummary) ? (
           <Button
@@ -1533,6 +1987,11 @@ export default function Panel() {
       })
     } else if (!isVisible && lastObservedPanelVisible) {
       lastObservedPanelVisible = false
+      if (dirtyDraftUpdates.size > 0) {
+        queueMicrotask(() => {
+          void flushDraftsToWorker()
+        })
+      }
     }
   }
 
@@ -1573,6 +2032,9 @@ export default function Panel() {
           label="双语助手视图切换"
           value={tab}
           onChange={(nextTab) => {
+            if (dirtyDraftUpdates.size > 0) {
+              void flushDraftsToWorker()
+            }
             set(activeTab, nextTab)
             set(errorBannerAtom, '')
             set(infoBannerAtom, '')

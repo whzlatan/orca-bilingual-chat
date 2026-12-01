@@ -5,10 +5,12 @@
 // and windows/shards large histories so `panels.post` (256 KiB) and `plugin.request` (1 MiB) never overflow.
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
+import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   stripUndefined,
   type BilingualMessage,
+  type BotHandoffPayload,
   type ConversationRecord,
   type ConversationSummary,
   type FullStateSnapshot,
@@ -26,11 +28,15 @@ import {
   type HttpPostJsonFn
 } from './translator'
 import {
+  copyTextToSystemClipboard,
   createNoopOrcaCliAdapter,
   createOrcaCliAdapter,
+  isBotRequestTypeError,
+  isBotWorkspacePath,
   isOfflineCheckProcess,
   PANEL_ID,
   PLUGIN_ID,
+  resolveDefaultDraftCacheFilePath,
   type OrcaCliAdapter,
   type ReadChatEntry
 } from './orca-cli'
@@ -47,6 +53,13 @@ export const DEFAULT_CSV_PATH = ''
 const MAX_WINDOW_TOKENS = 120
 const MAX_POLL_RETRIES = 3
 const POST_IDLE_GRACE_POLLS = 2
+/**
+ * A trailing assistant reply that stays byte-identical this long while the session still reads `working`
+ * is treated as finished. Agents keep reporting `working` while background tasks (background shells,
+ * sub-agents, monitors) run after the turn's final reply, which would otherwise block translation until
+ * every background task exits.
+ */
+const STREAMING_TAIL_SETTLE_MS = 6000
 
 // Strict IPC & storage byte budgets (Orca caps `storage.set` & `panels.post` at 262,144 B and `plugin.request` at 1,048,576 B)
 const HOST_STORAGE_VALUE_HARD_LIMIT = 262_144
@@ -64,7 +77,13 @@ export type WorkerDeps = {
   cli?: OrcaCliAdapter
   httpPostJson?: HttpPostJsonFn
   readCsvFile?: (filePath: string) => string | null
+  copyToClipboard?: (text: string) => Promise<{ copied: boolean; error?: string }>
+  fsExistsFn?: (targetPath: string) => boolean
+  /** Optional override path for the temporary draft cache file (`null` keeps drafts in-memory only). */
+  draftCacheFilePath?: string | null
   pollIntervalMs?: number
+  /** How long an unchanged trailing reply must persist under `working` before it is translated (default 6000). */
+  tailSettleMs?: number
   maxPollRetries?: number
   hookTimeoutMs?: number
   modulePath?: string
@@ -549,8 +568,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
     deps.cli ??
     (isOfflineCheckProcess()
       ? createNoopOrcaCliAdapter()
-      : createOrcaCliAdapter({ modulePath: deps.modulePath }))
+      : createOrcaCliAdapter({
+          modulePath: deps.modulePath,
+          fsExistsFn: deps.fsExistsFn
+        }))
   const postFn = deps.httpPostJson ?? defaultHttpPostJson
+  const copyFn = deps.copyToClipboard ?? copyTextToSystemClipboard
+  const fsExists = deps.fsExistsFn ?? fs.existsSync
   const readCsv =
     deps.readCsvFile ??
     ((filePath: string) => {
@@ -561,8 +585,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
       }
     })
   const pollIntervalMs = deps.pollIntervalMs ?? 2500
+  const tailSettleMs = deps.tailSettleMs ?? STREAMING_TAIL_SETTLE_MS
   const maxPollRetries = deps.maxPollRetries ?? MAX_POLL_RETRIES
   const hookTimeoutMs = deps.hookTimeoutMs ?? 1750
+  const effectiveDraftCachePath: string | null =
+    deps.draftCacheFilePath !== undefined
+      ? deps.draftCacheFilePath
+      : isOfflineCheckProcess() || deps.cli !== undefined
+        ? null
+        : resolveDefaultDraftCacheFilePath({ modulePath: deps.modulePath })
 
   let inMemoryApiKey: string | null = null
   let lastSecretWarning: string | undefined
@@ -571,12 +602,35 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
   const knownSessionIds = new Set<string>()
   const activeWatchingSessions = new Set<string>()
   const idleGracePolls = new Map<string, number>()
+  /** First time the current trailing assistant text (by hash) was seen while the session read `working`. */
+  const workingTailObservations = new Map<string, { hash: string; firstSeenAt: number }>()
+  /** Trailing reply translated early (settled under `working`); replaced in place if the agent later extends it. */
+  const settledTailTranslations = new Map<string, { englishText: string; messageId: string }>()
   const prevUnreadBySession = new Map<string, boolean>()
   const lastSyncedRemoteStamp = new Map<string, string>()
   const retryExhaustedAtUpdatedAt = new Map<string, number>()
-  const syncingLocks = new Set<string>()
+  const inFlightSyncs = new Map<
+    string,
+    {
+      promise: Promise<{
+        syncedCount: number
+        sessionState: string
+        skippedStreamingTail?: boolean
+        conversation: ConversationRecord | null
+      }>
+      pendingMode: 'auto' | 'backfill' | null
+      pendingEnv?: string
+    }
+  >()
+  let draftCacheLoaded = false
+  const draftCacheEntries = new Map<string, { text: string; updatedAt: number }>()
   const sessionDeleteEpoch = new Map<string, number>()
   const deletedSessionBaselines = new Map<string, string[]>()
+  const runtimeBotSessionIds = new Map<string, string | undefined>()
+  const runtimeBotWorkspaceIds = new Map<string, string | undefined>()
+  const handoffWatchedSessions = new Set<string>()
+  const handoffBaselineTokens = new Map<string, string[]>()
+  const handoffFullEnglishCache = new Map<string, string>()
   const pollRetryState = new Map<
     string,
     { attempts: number; nextRetryAt: number; lastError: string }
@@ -596,6 +650,152 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
       () => undefined
     )
     return next
+  }
+
+  function ensureDraftCacheLoaded(): void {
+    if (draftCacheLoaded) return
+    draftCacheLoaded = true
+    if (!effectiveDraftCachePath) return
+    try {
+      if (!fs.existsSync(effectiveDraftCachePath)) return
+      const rawText = fs.readFileSync(effectiveDraftCachePath, 'utf8')
+      if (!rawText.trim()) return
+      const parsed = JSON.parse(rawText) as {
+        drafts?: Record<string, { text?: unknown; updatedAt?: unknown } | string>
+      }
+      if (!parsed || typeof parsed !== 'object' || !parsed.drafts || typeof parsed.drafts !== 'object') {
+        return
+      }
+      const now = Date.now()
+      for (const [sid, entry] of Object.entries(parsed.drafts)) {
+        if (!sid) continue
+        if (typeof entry === 'string' && entry) {
+          draftCacheEntries.set(sid, { text: entry, updatedAt: now })
+        } else if (entry && typeof entry === 'object' && typeof entry.text === 'string' && entry.text) {
+          draftCacheEntries.set(sid, {
+            text: entry.text,
+            updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : now
+          })
+        }
+      }
+    } catch (err) {
+      orca.log(`[bilingual] draft cache load skipped: ${sanitizeSensitiveText(err, 120)}`)
+    }
+  }
+
+  function persistDraftCacheToDisk(): void {
+    if (!effectiveDraftCachePath) return
+    const serializedObj: {
+      version: 1
+      updatedAt: number
+      drafts: Record<string, { text: string; updatedAt: number }>
+    } = {
+      version: 1,
+      updatedAt: Date.now(),
+      drafts: {}
+    }
+    for (const [sid, item] of draftCacheEntries.entries()) {
+      if (item.text) {
+        serializedObj.drafts[sid] = item
+      }
+    }
+    const payload = JSON.stringify(serializedObj)
+    const dir = path.dirname(effectiveDraftCachePath)
+    const tmpPath = `${effectiveDraftCachePath}.tmp.${process.pid}`
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
+      try {
+        fs.renameSync(tmpPath, effectiveDraftCachePath)
+      } catch {
+        fs.writeFileSync(effectiveDraftCachePath, payload, { encoding: 'utf8', mode: 0o600 })
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+        } catch {
+          // Ignore temp cleanup race
+        }
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
+      } catch {
+        // Ignore temp cleanup race
+      }
+      orca.log(`[bilingual] draft cache write warning: ${sanitizeSensitiveText(err, 120)}`)
+    }
+  }
+
+  function applyDraftCacheUpdates(updates: Record<string, string>): number {
+    ensureDraftCacheLoaded()
+    const now = Date.now()
+    let changed = false
+    for (const [sid, rawVal] of Object.entries(updates ?? {})) {
+      if (!sid) continue
+      const val = typeof rawVal === 'string' ? rawVal : ''
+      if (!val) {
+        if (draftCacheEntries.delete(sid)) {
+          changed = true
+        }
+      } else {
+        const prev = draftCacheEntries.get(sid)
+        if (!prev || prev.text !== val) {
+          changed = true
+        }
+        draftCacheEntries.set(sid, { text: val, updatedAt: now })
+      }
+    }
+
+    const MAX_DRAFTS_COUNT = 80
+    const MAX_DRAFTS_DISK_BYTES = 4 * 1024 * 1024
+    if (draftCacheEntries.size > 0) {
+      const sorted = Array.from(draftCacheEntries.entries()).sort(
+        ([, a], [, b]) => b.updatedAt - a.updatedAt
+      )
+      draftCacheEntries.clear()
+      let totalBytes = 64
+      for (const [sid, item] of sorted) {
+        const entryBytes = Buffer.byteLength(item.text, 'utf8') + sid.length + 48
+        if (
+          draftCacheEntries.size >= MAX_DRAFTS_COUNT ||
+          (draftCacheEntries.size > 0 && totalBytes + entryBytes > MAX_DRAFTS_DISK_BYTES)
+        ) {
+          changed = true
+          continue
+        }
+        draftCacheEntries.set(sid, item)
+        totalBytes += entryBytes
+      }
+    }
+
+    if (changed) {
+      persistDraftCacheToDisk()
+    }
+    return draftCacheEntries.size
+  }
+
+  function snapshotDraftsForWire(focusedSessionId: string | null): Record<string, string> {
+    ensureDraftCacheLoaded()
+    if (draftCacheEntries.size === 0) return {}
+    const ordered = Array.from(draftCacheEntries.entries()).sort(([sidA, a], [sidB, b]) => {
+      if (sidA === focusedSessionId) return -1
+      if (sidB === focusedSessionId) return 1
+      return b.updatedAt - a.updatedAt
+    })
+    const out: Record<string, string> = {}
+    let usedBytes = 2
+    const MAX_WIRE_DRAFTS_BYTES = 140 * 1024
+    for (const [sid, item] of ordered) {
+      if (!item.text) continue
+      const itemBytes = utf8ByteLength(item.text) + sid.length + 6
+      if (Object.keys(out).length > 0 && usedBytes + itemBytes > MAX_WIRE_DRAFTS_BYTES) {
+        continue
+      }
+      if (itemBytes <= MAX_WIRE_DRAFTS_BYTES) {
+        out[sid] = item.text
+        usedBytes += itemBytes
+      }
+    }
+    return out
   }
 
   async function setStorageValueChecked(key: string, rawValue: unknown): Promise<void> {
@@ -708,11 +908,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
           : undefined,
         syncCursor: conv.syncCursor
           ? {
-              windowTokens: conv.syncCursor.windowTokens.slice(-MAX_WINDOW_TOKENS),
-              pendingNewUserTurn: conv.syncCursor.pendingNewUserTurn,
-              preSendTokens: conv.syncCursor.preSendTokens
-                ? conv.syncCursor.preSendTokens.slice(-MAX_WINDOW_TOKENS)
-                : undefined
+              windowTokens: conv.syncCursor.windowTokens.slice(-MAX_WINDOW_TOKENS)
             }
           : undefined,
         messages: fullMessages,
@@ -950,12 +1146,35 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
     newlyCreatedSessionId: string | null
     nativeReadTransitionSid: string | null
   }> {
-    const [rawSessions, hostCtx, hostAgentsRes, activeWt] = await Promise.all([
+    const [rawSessions, hostCtx, hostAgentsRes, activeWt, hostWorkspacesRes] = await Promise.all([
       cli.listSessions().catch(() => [] as SessionSummary[]),
       orca.host.call('workspace.readContext').catch(() => null),
       orca.host.call('agents.list').catch(() => ({ agents: [] })),
-      cli.getActiveWorktreeInfo().catch(() => null)
+      cli.getActiveWorktreeInfo().catch(() => null),
+      orca.host.has('workspace.list')
+        ? orca.host.call('workspace.list').catch(() => null)
+        : Promise.resolve(null)
     ])
+
+    const botWorkspaceNames = new Map<string, string>(
+      Array.from(runtimeBotWorkspaceIds.entries()).map(([k, v]) => [k, v ?? ''])
+    )
+    for (const ws of hostWorkspacesRes?.workspaces ?? []) {
+      if (
+        (ws.kind === 'folder' || ws.id.startsWith('folder:')) &&
+        isBotWorkspacePath(ws.path, {
+          checkDiskMarkers: !ws.hostId || ws.hostId === 'local',
+          fsExistsFn: fsExists
+        })
+      ) {
+        botWorkspaceNames.set(ws.id, ws.name || '')
+      }
+    }
+    for (const raw of rawSessions) {
+      if (raw.isBot && raw.worktreeId?.startsWith('folder:')) {
+        botWorkspaceNames.set(raw.worktreeId, raw.botName || raw.workspace || '')
+      }
+    }
 
     const activeWtSessionIds = new Set(activeWt?.activeSessionIds ?? [])
     const hostTitles = new Set(
@@ -976,18 +1195,40 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
           Boolean(focusedWorkspaceName) &&
           s.workspace === focusedWorkspaceName &&
           (hostTitles.size === 0 || hostTitles.has(s.title)))
-      return {
+
+      const wsBotLabel = s.worktreeId ? botWorkspaceNames.get(s.worktreeId) : undefined
+      const isBot = Boolean(
+        s.isBot ||
+          runtimeBotSessionIds.has(s.orcaSessionId) ||
+          wsBotLabel !== undefined
+      )
+      const resolvedBotName = isBot
+        ? s.botName ||
+          runtimeBotSessionIds.get(s.orcaSessionId) ||
+          wsBotLabel ||
+          s.workspace ||
+          undefined
+        : undefined
+
+      return stripUndefined({
         ...s,
-        isFocusedWorkspace: inFocused
-      }
+        isFocusedWorkspace: inFocused,
+        isBot: isBot ? true : undefined,
+        botName: resolvedBotName
+      })
     })
 
-    // Detect when user clicks back onto a completed background native tab in Orca (`unread: true -> false`)
+    // Detect when user clicks back onto a completed background native tab in Orca (`unread: true -> false`),
+    // while tracking `unread` across ALL workspaces (`allUnreadBySession`) so completions while in another workspace are never missed.
     let nativeReadTransitionSid: string | null = null
-    if (activeWt?.unreadBySession) {
-      for (const [sid, isUnread] of Object.entries(activeWt.unreadBySession)) {
+    const allUnreadSource = activeWt?.allUnreadBySession ?? activeWt?.unreadBySession
+    if (allUnreadSource) {
+      for (const [sid, isUnread] of Object.entries(allUnreadSource)) {
         const wasUnread = prevUnreadBySession.get(sid)
-        if (wasUnread === true && isUnread === false) {
+        const inActiveWorkspace =
+          activeWtSessionIds.has(sid) ||
+          Boolean(activeWt?.unreadBySession && Object.prototype.hasOwnProperty.call(activeWt.unreadBySession, sid))
+        if (inActiveWorkspace && wasUnread === true && isUnread === false) {
           nativeReadTransitionSid = sid
           lastNativeFocusedSessionId = sid
         }
@@ -1146,7 +1387,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
           if (retryInfo && now < retryInfo.nextRetryAt) {
             continue
           }
-          void syncOneSession(sid).catch((err) => {
+          void syncOneSession(sid, undefined, { mode: 'auto', consumeGracePoll: true }).catch((err) => {
             void handleBackgroundSyncFailure(sid, err)
           })
         }
@@ -1170,27 +1411,159 @@ function findWindowOverlapWithWorkingTail(
   return direct
 }
 
+  type PlannedAssistantCandidate = CompletedEntryItem & {
+    /** When backfilling an earlier turn ahead of an already-stored message, insert before this message ID. */
+    insertBeforeMessageId?: string
+  }
+
+  /**
+   * Aligns already-translated `assistant` messages in `existingMessages` against completed `assistant`
+   * entries in `orca agent read --limit 100` via Longest Common Subsequence (breaking ties toward earlier
+   * remote indices so newly appended identical replies in later turns remain unmatched and get translated).
+   */
+  function alignStoredWithRemoteAssistants(
+    existingMessages: readonly BilingualMessage[],
+    rawEntries: readonly ReadChatEntry[],
+    completedItems: readonly CompletedEntryItem[]
+  ): {
+    remoteAssistants: CompletedEntryItem[]
+    unmatchedCandidates: PlannedAssistantCandidate[]
+    lastMatchedRIndex: number
+  } {
+    const remoteAssistants = completedItems.filter((item) => item.role === 'assistant')
+    const storedAssistants = existingMessages
+      .map((msg, msgIdx) => ({ msg, msgIdx }))
+      .filter((x) => x.msg.role === 'assistant')
+      .slice(-120)
+      .map((x) => ({
+        id: x.msg.id,
+        msgIdx: x.msgIdx,
+        hash: hashAssistantText(x.msg.englishText || x.msg.sourceText)
+      }))
+
+    const p = storedAssistants.length
+    const m = remoteAssistants.length
+    if (m === 0) {
+      return { remoteAssistants: [], unmatchedCandidates: [], lastMatchedRIndex: -1 }
+    }
+    if (p === 0) {
+      return {
+        remoteAssistants,
+        unmatchedCandidates: remoteAssistants.map((item) => ({ ...item })),
+        lastMatchedRIndex: -1
+      }
+    }
+
+    const dp: number[][] = Array.from({ length: p + 1 }, () => new Array<number>(m + 1).fill(0))
+    for (let i = p - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        if (storedAssistants[i].hash === remoteAssistants[j].hash) {
+          dp[i][j] = 1 + dp[i + 1][j + 1]
+        } else {
+          dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1])
+        }
+      }
+    }
+
+    const matchedRemoteToStored = new Map<number, { id: string; msgIdx: number }>()
+    let i = 0
+    let j = 0
+    while (i < p && j < m) {
+      if (
+        storedAssistants[i].hash === remoteAssistants[j].hash &&
+        1 + dp[i + 1][j + 1] === dp[i][j]
+      ) {
+        matchedRemoteToStored.set(j, storedAssistants[i])
+        i += 1
+        j += 1
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        i += 1
+      } else {
+        j += 1
+      }
+    }
+
+    let lastMatchedRIndex = -1
+    const matchedRIndices = Array.from(matchedRemoteToStored.keys()).sort((a, b) => a - b)
+    if (matchedRIndices.length > 0) {
+      lastMatchedRIndex = matchedRIndices[matchedRIndices.length - 1]
+    }
+
+    const unmatchedCandidates: PlannedAssistantCandidate[] = []
+    for (let rIdx = 0; rIdx < m; rIdx++) {
+      if (matchedRemoteToStored.has(rIdx)) continue
+      const cand = remoteAssistants[rIdx]
+      const nextMatchedRIdx = matchedRIndices.find((k) => k > rIdx)
+      let insertBeforeMessageId: string | undefined
+      if (nextMatchedRIdx !== undefined) {
+        const anchorStored = matchedRemoteToStored.get(nextMatchedRIdx)!
+        const nextRemote = remoteAssistants[nextMatchedRIdx]
+        let hasUserBetween = false
+        for (let eIdx = cand.entryIndex + 1; eIdx < nextRemote.entryIndex; eIdx++) {
+          if (rawEntries[eIdx]?.kind === 'message' && rawEntries[eIdx]?.role === 'user') {
+            hasUserBetween = true
+            break
+          }
+        }
+        let targetMsgIdx = anchorStored.msgIdx
+        if (hasUserBetween) {
+          while (targetMsgIdx > 0 && existingMessages[targetMsgIdx - 1]?.role === 'user') {
+            targetMsgIdx -= 1
+          }
+        }
+        insertBeforeMessageId = existingMessages[targetMsgIdx]?.id ?? anchorStored.id
+      }
+      unmatchedCandidates.push(
+        insertBeforeMessageId ? { ...cand, insertBeforeMessageId } : { ...cand }
+      )
+    }
+
+    return {
+      remoteAssistants,
+      unmatchedCandidates,
+      lastMatchedRIndex
+    }
+  }
+
   /**
    * Computes which completed assistant replies in `readData.entries` have not yet been translated,
-   * supporting identical replies in separate turns AND sliding `--limit 100` windows.
+   * using stateless sequence-overlap + stored-message alignment (zero `pendingNewUserTurn` deadlock),
+   * self-healing stuck sessions, and supporting both `'auto'` sync and explicit `'backfill'` ("对比补译").
    */
   function selectUnseenCandidates(params: {
     sessionId: string
     entries: readonly ReadChatEntry[]
     isWorking: boolean
     existingConv: ConversationRecord | undefined
+    mode?: 'auto' | 'backfill'
   }): {
-    candidates: CompletedEntryItem[]
+    candidates: PlannedAssistantCandidate[]
     nextCursor: SyncCursor | null
     legacySeenHashes: string[]
   } {
-    const { sessionId, entries, isWorking, existingConv } = params
+    const { sessionId, entries, isWorking, existingConv, mode = 'auto' } = params
     const completedItems = extractCompletedMessages(entries, isWorking)
-    const allItemsIncludingStreaming = isWorking
-      ? extractCompletedMessages(entries, false)
-      : completedItems
     const currTokens = completedItems.map((item) => item.token)
-    const allTokensIncludingStreaming = allItemsIncludingStreaming.map((item) => item.token)
+
+    // Explicit "对比补译" (`mode === 'backfill'`): idempotently compare all completed assistant replies in
+    // `--limit 100` against `existingConv.messages` and backfill every untranslated reply in chronological order.
+    if (mode === 'backfill') {
+      const alignment = alignStoredWithRemoteAssistants(
+        existingConv?.messages ?? [],
+        entries,
+        completedItems
+      )
+      return {
+        candidates: alignment.unmatchedCandidates,
+        nextCursor:
+          currTokens.length > 0
+            ? { windowTokens: currTokens.slice(-MAX_WINDOW_TOKENS) }
+            : (existingConv?.syncCursor
+                ? { windowTokens: existingConv.syncCursor.windowTokens.slice(-MAX_WINDOW_TOKENS) }
+                : null),
+        legacySeenHashes: existingConv?.seenAssistantHashes ?? []
+      }
+    }
 
     let lastUserItemIdx = -1
     for (let i = completedItems.length - 1; i >= 0; i--) {
@@ -1200,108 +1573,82 @@ function findWindowOverlapWithWorkingTail(
       }
     }
 
-    // 1. First-time sync of a session that has no stored conversation (or after explicit history delete)
+    // 1. First-time auto-sync of a session that has no stored conversation (or after explicit history delete / pending Bot handoff)
     if (!existingConv) {
       const deletedBaseline = deletedSessionBaselines.get(sessionId)
-      if (deletedBaseline) {
+      const handoffBaseline = handoffBaselineTokens.get(sessionId)
+      const activeBaseline = deletedBaseline ?? handoffBaseline
+      if (activeBaseline) {
         if (currTokens.length === 0) {
           return { candidates: [], nextCursor: null, legacySeenHashes: [] }
         }
-        const overlap = findWindowOverlapWithWorkingTail(deletedBaseline, currTokens)
+        const overlap = findWindowOverlapWithWorkingTail(activeBaseline, currTokens)
         const after = completedItems
           .slice(overlap)
-          .filter(
-            (item) =>
-              item.role === 'assistant' &&
-              item.entryIndex >
-                (lastUserItemIdx >= 0 ? completedItems[lastUserItemIdx].entryIndex : -1)
-          )
+          .filter((item) => item.role === 'assistant')
         return {
           candidates: after,
-          nextCursor: { windowTokens: currTokens.slice(-MAX_WINDOW_TOKENS) },
-          legacySeenHashes: currTokens.slice(0, -1)
+          nextCursor: after.length > 0 ? { windowTokens: currTokens.slice(-MAX_WINDOW_TOKENS) } : null,
+          legacySeenHashes: []
         }
       }
 
+      // Translate ALL completed assistant replies in the latest turn (not just `.slice(-1)`), while keeping older pre-plugin turns in baseline
       const latestTurnAssistants = completedItems.filter(
         (item, idx) => item.role === 'assistant' && idx > lastUserItemIdx
       )
-      const firstViewCandidate = latestTurnAssistants.slice(-1)
       return {
-        candidates: firstViewCandidate,
+        candidates: latestTurnAssistants,
         nextCursor: { windowTokens: currTokens.slice(-MAX_WINDOW_TOKENS) },
         legacySeenHashes: completedItems
-          .filter((x) => x.role === 'assistant')
-          .slice(0, -1)
+          .filter((x, idx) => x.role === 'assistant' && idx <= lastUserItemIdx)
           .map((x) => x.hash)
       }
     }
 
-    // 2. Modern sequence-overlap cursor (`syncCursor`)
+    // 2. Stateless cursor overlap + self-healing stored-history reconciliation (replaces `pendingNewUserTurn`)
     if (existingConv.syncCursor) {
       const cursor = existingConv.syncCursor
+      const effectiveWindow =
+        cursor.windowTokens.length > 0 ? cursor.windowTokens : (cursor.preSendTokens ?? [])
+
       if (currTokens.length === 0) {
         return {
           candidates: [],
-          nextCursor: cursor,
+          nextCursor: { windowTokens: effectiveWindow.slice(-MAX_WINDOW_TOKENS) },
           legacySeenHashes: existingConv.seenAssistantHashes ?? []
         }
       }
 
-      if (cursor.pendingNewUserTurn) {
-        const baseline = cursor.preSendTokens ?? cursor.windowTokens
-        // Fast check: if every message currently visible in `entries` was already part of `baseline`,
-        // the newly sent user prompt has not materialized in `agent read` yet!
-        if (
-          allTokensIncludingStreaming.length > 0 &&
-          findSuffixPrefixOverlap(baseline, allTokensIncludingStreaming) ===
-            allTokensIncludingStreaming.length
+      const overlap = findWindowOverlapWithWorkingTail(effectiveWindow, currTokens)
+      const alignment = alignStoredWithRemoteAssistants(
+        existingConv.messages,
+        entries,
+        completedItems
+      )
+      const selectedEntryIndices = new Set<number>()
+      if (overlap > 0 || alignment.lastMatchedRIndex < 0) {
+        for (let idx = overlap; idx < completedItems.length; idx++) {
+          if (completedItems[idx].role === 'assistant') {
+            selectedEntryIndices.add(completedItems[idx].entryIndex)
+          }
+        }
+      }
+
+      // Self-heal any session (including legacy `pendingNewUserTurn: true` deadlocks or prematurely advanced cursors)
+      // by checking completed assistant replies that appear AFTER the last translated assistant in `existingConv.messages`.
+      if (alignment.lastMatchedRIndex >= 0) {
+        for (
+          let rIdx = alignment.lastMatchedRIndex + 1;
+          rIdx < alignment.remoteAssistants.length;
+          rIdx++
         ) {
-          return {
-            candidates: [],
-            nextCursor: cursor,
-            legacySeenHashes: existingConv.seenAssistantHashes ?? []
-          }
-        }
-
-        const preOverlap = findWindowOverlapWithWorkingTail(baseline, currTokens)
-        const afterPre = completedItems.slice(preOverlap)
-        const newUserOffset = afterPre.findIndex((item) => item.role === 'user')
-
-        if (newUserOffset >= 0) {
-          // New user prompt has landed in `agent read`! All assistant replies after the latest user turn are fresh.
-          const freshCandidates = completedItems.filter(
-            (item, idx) => item.role === 'assistant' && idx > lastUserItemIdx
-          )
-          return {
-            candidates: freshCandidates,
-            nextCursor: { windowTokens: currTokens.slice(-MAX_WINDOW_TOKENS) },
-            legacySeenHashes: existingConv.seenAssistantHashes ?? []
-          }
-        }
-
-        const hasManyTools = entries.filter((e) => e.kind === 'tool').length >= 50
-        if (preOverlap === 0 && baseline.length > 0 && hasManyTools) {
-          // Extreme >100-entry tool burst scrolled both `baseline` and the new `user` entry off the window
-          const burstCandidates = completedItems.filter((item) => item.role === 'assistant')
-          return {
-            candidates: burstCandidates,
-            nextCursor: { windowTokens: currTokens.slice(-MAX_WINDOW_TOKENS) },
-            legacySeenHashes: existingConv.seenAssistantHashes ?? []
-          }
-        }
-
-        // Mail hasn't materialized as a new turn in `agent read` yet; hold steady so prior turn never repeats
-        return {
-          candidates: [],
-          nextCursor: cursor,
-          legacySeenHashes: existingConv.seenAssistantHashes ?? []
+          selectedEntryIndices.add(alignment.remoteAssistants[rIdx].entryIndex)
         }
       }
 
-      const overlap = findWindowOverlapWithWorkingTail(cursor.windowTokens, currTokens)
-      const candidates = completedItems.filter(
-        (item, idx) => idx >= overlap && item.role === 'assistant' && idx > lastUserItemIdx
+      const candidates = alignment.remoteAssistants.filter((item) =>
+        selectedEntryIndices.has(item.entryIndex)
       )
       return {
         candidates,
@@ -1331,258 +1678,452 @@ function findWindowOverlapWithWorkingTail(
     }
   }
 
-  async function syncOneSession(
+  async function runSingleSyncPass(
     sessionId: string,
-    environment?: string
+    environment: string | undefined,
+    mode: 'auto' | 'backfill',
+    epochAtStart: number,
+    consumeGracePoll: boolean
   ): Promise<{
     syncedCount: number
     sessionState: string
+    skippedStreamingTail?: boolean
     conversation: ConversationRecord | null
   }> {
-    if (syncingLocks.has(sessionId)) {
-      const map = await withStorageLock(() => loadConversationsUnlocked())
-      const existing = map[sessionId]
-      return {
-        syncedCount: 0,
-        sessionState: activeWatchingSessions.has(sessionId) ? 'working' : 'waiting',
-        conversation: existing
-          ? sliceConversationWindow(existing, { maxBytes: MAX_CONV_PAGE_BYTES })
-          : null
+    const [focusState, initialMap, cfg] = await Promise.all([
+      resolveSessionsAndFocus(),
+      withStorageLock(() => loadConversationsUnlocked()),
+      getEffectiveConfig()
+    ])
+
+    const initialConv = initialMap[sessionId]
+    const initialMsgIds = new Set((initialConv?.messages ?? []).map((m) => m.id))
+    const liveRow = focusState.sessions.find((s) => s.orcaSessionId === sessionId)
+    const targetEnv = environment || liveRow?.environment || initialConv?.environment
+
+    const readData = await cli.readSession(sessionId, 100, targetEnv)
+    const readCompletedAt = Date.now()
+
+    const sessionState = liveRow?.state || readData.state || 'waiting'
+    const isTerminalAlreadyDone =
+      (liveRow?.kind === 'terminal' || readData.kind === 'terminal') &&
+      liveRow?.state === 'done'
+    const isWorking =
+      sessionState === 'working' || (!isTerminalAlreadyDone && readData.state === 'working')
+
+    const lastRawEntry = readData.entries[readData.entries.length - 1]
+    const lastRawText = (lastRawEntry?.text ?? '').trim()
+    const hasWorkingAssistantTail = Boolean(
+      isWorking &&
+        lastRawEntry &&
+        lastRawEntry.kind === 'message' &&
+        lastRawEntry.role === 'assistant' &&
+        lastRawText
+    )
+
+    // The session can stay `working` long after its final reply (background shells / sub-agents still
+    // running). Treat a trailing reply that has not changed for `tailSettleMs` as complete.
+    let tailSettled = false
+    if (hasWorkingAssistantTail) {
+      const tailHash = hashAssistantText(lastRawText)
+      const seen = workingTailObservations.get(sessionId)
+      if (seen && seen.hash === tailHash) {
+        tailSettled = readCompletedAt - seen.firstSeenAt >= tailSettleMs
+      } else {
+        workingTailObservations.set(sessionId, { hash: tailHash, firstSeenAt: readCompletedAt })
+      }
+    } else {
+      workingTailObservations.delete(sessionId)
+    }
+    const skippedStreamingTail = hasWorkingAssistantTail && !tailSettled
+    const isTailStillOpen = isWorking && !tailSettled
+
+    const plan = selectUnseenCandidates({
+      sessionId,
+      entries: readData.entries,
+      isWorking: isTailStillOpen,
+      existingConv: initialConv,
+      mode
+    })
+
+    // If an early-settled tail was later extended by the agent, replace that translation instead of appending.
+    const settledTail = settledTailTranslations.get(sessionId)
+    const replacementTargets = new Map<number, string>()
+    if (settledTail) {
+      for (const candidate of plan.candidates) {
+        if (
+          candidate.text !== settledTail.englishText &&
+          candidate.text.startsWith(settledTail.englishText)
+        ) {
+          replacementTargets.set(candidate.entryIndex, settledTail.messageId)
+        }
       }
     }
+    const lastRawEntryIndex = readData.entries.length - 1
 
-    syncingLocks.add(sessionId)
-    const epochAtStart = sessionDeleteEpoch.get(sessionId) ?? 0
-    try {
-      const [focusState, initialMap, cfg] = await Promise.all([
-        resolveSessionsAndFocus(),
-        withStorageLock(() => loadConversationsUnlocked()),
-        getEffectiveConfig()
-      ])
-
-      const initialConv = initialMap[sessionId]
-      const initialMsgIds = new Set((initialConv?.messages ?? []).map((m) => m.id))
-      const liveRow = focusState.sessions.find((s) => s.orcaSessionId === sessionId)
-      const targetEnv = environment || liveRow?.environment || initialConv?.environment
-
-      const readData = await cli.readSession(sessionId, 100, targetEnv)
-      const readCompletedAt = Date.now()
-
-      const sessionState = liveRow?.state || readData.state || 'waiting'
-      const isWorking = sessionState === 'working' || readData.state === 'working'
-
-      const plan = selectUnseenCandidates({
-        sessionId,
-        entries: readData.entries,
-        isWorking,
-        existingConv: initialConv
-      })
-
-      let sessionChunkCache = pendingRetryChunkCache.get(sessionId)
-      if (!sessionChunkCache) {
-        sessionChunkCache = new Map<string, string>()
-        pendingRetryChunkCache.set(sessionId, sessionChunkCache)
+    let sessionChunkCache = pendingRetryChunkCache.get(sessionId)
+    if (!sessionChunkCache) {
+      sessionChunkCache = new Map<string, string>()
+      pendingRetryChunkCache.set(sessionId, sessionChunkCache)
+    }
+    const cachedPostFn: HttpPostJsonFn = async (url, headers, body, timeoutMs) => {
+      const cacheKey = createHash('sha1').update(`${url}\0${body}`).digest('hex')
+      const cached = sessionChunkCache!.get(cacheKey)
+      if (cached !== undefined) {
+        return { status: 200, text: cached }
       }
-      const cachedPostFn: HttpPostJsonFn = async (url, headers, body, timeoutMs) => {
-        const cacheKey = createHash('sha1').update(`${url}\0${body}`).digest('hex')
-        const cached = sessionChunkCache!.get(cacheKey)
-        if (cached !== undefined) {
-          return { status: 200, text: cached }
-        }
-        const res = await postFn(url, headers, body, timeoutMs)
-        if (res.status >= 200 && res.status < 300 && sessionChunkCache!.size < 256) {
-          sessionChunkCache!.set(cacheKey, res.text)
-        }
-        return res
+      const res = await postFn(url, headers, body, timeoutMs)
+      if (res.status >= 200 && res.status < 300 && sessionChunkCache!.size < 256) {
+        sessionChunkCache!.set(cacheKey, res.text)
       }
+      return res
+    }
 
-      const newlyTranslated: BilingualMessage[] = []
-      for (const candidate of plan.candidates) {
-        // Abort early if history was deleted mid-translation
-        if ((sessionDeleteEpoch.get(sessionId) ?? 0) !== epochAtStart || disposed) {
-          return { syncedCount: 0, sessionState, conversation: null }
-        }
-        const skipApi =
-          !cfg.apiKey || isAlreadyChineseText(candidate.text, cfg.view.sourceLang)
-        const translatedReply = skipApi
-          ? candidate.text
-          : await translateMarkdown(
-              candidate.text,
-              {
-                baseUrl: cfg.view.baseUrl,
-                apiKey: cfg.apiKey,
-                model: cfg.view.model,
-                sourceLang: 'English',
-                targetLang: cfg.view.sourceLang
-              },
-              cachedPostFn
-            )
+    const newlyTranslated: {
+      message: BilingualMessage
+      insertBeforeMessageId?: string
+      replacesMessageId?: string
+      isSettledWorkingTail?: boolean
+    }[] = []
+    for (let idx = 0; idx < plan.candidates.length; idx++) {
+      const candidate = plan.candidates[idx]
+      // Abort early if history was deleted mid-translation
+      if ((sessionDeleteEpoch.get(sessionId) ?? 0) !== epochAtStart || disposed) {
+        return { syncedCount: 0, sessionState, conversation: null }
+      }
+      const skipApi =
+        !cfg.apiKey || isAlreadyChineseText(candidate.text, cfg.view.sourceLang)
+      const translatedReply = skipApi
+        ? candidate.text
+        : await translateMarkdown(
+            candidate.text,
+            {
+              baseUrl: cfg.view.baseUrl,
+              apiKey: cfg.apiKey,
+              model: cfg.view.model,
+              sourceLang: 'English',
+              targetLang: cfg.view.sourceLang
+            },
+            cachedPostFn
+          )
 
-        newlyTranslated.push({
+      newlyTranslated.push({
+        message: {
           id: generateId('asst'),
           role: 'assistant',
           sourceText: translatedReply,
           englishText: candidate.text,
-          createdAt: readCompletedAt
-        })
+          createdAt: readCompletedAt + idx
+        },
+        insertBeforeMessageId: candidate.insertBeforeMessageId,
+        replacesMessageId: replacementTargets.get(candidate.entryIndex),
+        isSettledWorkingTail: tailSettled && candidate.entryIndex === lastRawEntryIndex
+      })
+    }
+
+    // Commit under serialized storage mutex, re-checking delete epoch and merging concurrent user sends
+    const commitResult = await withStorageLock(async () => {
+      if (disposed || (sessionDeleteEpoch.get(sessionId) ?? 0) !== epochAtStart) {
+        return {
+          aborted: true as const,
+          syncedCount: 0,
+          conversation: null as ConversationRecord | null,
+          summaries: [] as ConversationSummary[],
+          allConversations: {} as Record<string, ConversationRecord>
+        }
       }
 
-      // Commit under serialized storage mutex, re-checking delete epoch and merging concurrent user sends
-      const commitResult = await withStorageLock(async () => {
-        if (disposed || (sessionDeleteEpoch.get(sessionId) ?? 0) !== epochAtStart) {
-          return {
-            aborted: true as const,
-            syncedCount: 0,
-            conversation: null as ConversationRecord | null,
-            summaries: [] as ConversationSummary[],
-            allConversations: {} as Record<string, ConversationRecord>
+      if (mode === 'backfill') {
+        deletedSessionBaselines.delete(sessionId)
+      }
+
+      const freshMap = await loadConversationsUnlocked()
+      const latestConv = freshMap[sessionId]
+      const concurrentUserSendAdded = Boolean(
+        latestConv?.messages.some((m) => m.role === 'user' && !initialMsgIds.has(m.id))
+      )
+
+      let mergedConv: ConversationRecord | undefined = latestConv
+      let needsPersist = false
+
+      if (!mergedConv) {
+        if (newlyTranslated.length > 0) {
+          deletedSessionBaselines.delete(sessionId)
+          const addedMsgs = newlyTranslated.map((x) => x.message)
+          mergedConv = {
+            sessionId,
+            environment: targetEnv || 'local',
+            title: liveRow?.title || `Session ${sessionId.slice(0, 8)}`,
+            agent: liveRow?.agent || readData.agent || cfg.view.defaultAgent,
+            workspace: liveRow?.workspace || '~',
+            kind: liveRow?.kind || readData.kind || 'chat',
+            updatedAt: Date.now(),
+            seenAssistantHashes: plan.legacySeenHashes,
+            syncCursor: plan.nextCursor
+              ? { windowTokens: plan.nextCursor.windowTokens.slice(-MAX_WINDOW_TOKENS) }
+              : undefined,
+            syncedAssistantCount: addedMsgs.length,
+            lastAssistantSignature:
+              addedMsgs.length > 0
+                ? hashAssistantText(addedMsgs[addedMsgs.length - 1].englishText)
+                : '',
+            messages: addedMsgs
           }
+          needsPersist = true
         }
-
-        const freshMap = await loadConversationsUnlocked()
-        const latestConv = freshMap[sessionId]
-
-        // Check if `bilingual.send` added a new user message concurrently while we were translating!
-        const concurrentSendHappened =
-          Boolean(latestConv?.syncCursor?.pendingNewUserTurn) &&
-          !initialConv?.syncCursor?.pendingNewUserTurn
-
-        let mergedConv: ConversationRecord | undefined = latestConv
-        if (!mergedConv) {
-          if (newlyTranslated.length > 0) {
-            deletedSessionBaselines.delete(sessionId)
-            mergedConv = {
-              sessionId,
-              environment: targetEnv || 'local',
-              title: liveRow?.title || `Session ${sessionId.slice(0, 8)}`,
-              agent: liveRow?.agent || readData.agent || cfg.view.defaultAgent,
-              workspace: liveRow?.workspace || '~',
-              kind: liveRow?.kind || readData.kind || 'chat',
-              updatedAt: Date.now(),
-              seenAssistantHashes: plan.legacySeenHashes,
-              syncCursor: plan.nextCursor ?? undefined,
-              syncedAssistantCount: newlyTranslated.length,
-              lastAssistantSignature:
-                newlyTranslated.length > 0
-                  ? hashAssistantText(newlyTranslated[newlyTranslated.length - 1].englishText)
-                  : '',
-              messages: [...newlyTranslated]
+      } else {
+        const baseMessages = [...mergedConv.messages]
+        if (newlyTranslated.length > 0) {
+          for (const item of newlyTranslated) {
+            if (item.replacesMessageId) {
+              const targetIdx = baseMessages.findIndex((m) => m.id === item.replacesMessageId)
+              const isLastAssistant =
+                targetIdx >= 0 &&
+                !baseMessages.slice(targetIdx + 1).some((m) => m.role === 'assistant')
+              if (isLastAssistant) {
+                baseMessages[targetIdx] = {
+                  ...item.message,
+                  id: baseMessages[targetIdx].id,
+                  createdAt: baseMessages[targetIdx].createdAt
+                }
+                item.message = baseMessages[targetIdx]
+                continue
+              }
             }
-          }
-        } else {
-          const baseMessages = [...mergedConv.messages]
-          if (newlyTranslated.length > 0) {
-            // Insert before any concurrent user message appended AFTER this sync began (immune to 1ms clock ties!)
+            if (item.insertBeforeMessageId) {
+              const anchorIdx = baseMessages.findIndex((m) => m.id === item.insertBeforeMessageId)
+              if (anchorIdx >= 0) {
+                baseMessages.splice(anchorIdx, 0, item.message)
+                continue
+              }
+            }
+            // Insert tail replies before any concurrent user message appended AFTER this sync began
             const firstConcurrentUserIdx = baseMessages.findIndex(
               (m) => m.role === 'user' && !initialMsgIds.has(m.id)
             )
             if (firstConcurrentUserIdx >= 0) {
-              baseMessages.splice(firstConcurrentUserIdx, 0, ...newlyTranslated)
+              baseMessages.splice(firstConcurrentUserIdx, 0, item.message)
             } else {
-              baseMessages.push(...newlyTranslated)
+              baseMessages.push(item.message)
             }
           }
-
-          // Preserve concurrent send's `pendingNewUserTurn`, while advancing `preSendTokens` to include what we just synced
-          const mergedCursor: SyncCursor | undefined = concurrentSendHappened
-            ? {
-                windowTokens: plan.nextCursor?.windowTokens ?? mergedConv.syncCursor?.windowTokens ?? [],
-                pendingNewUserTurn: true,
-                preSendTokens:
-                  plan.nextCursor?.windowTokens ?? mergedConv.syncCursor?.preSendTokens
-              }
-            : (plan.nextCursor ?? mergedConv.syncCursor)
-
-          mergedConv = {
-            ...mergedConv,
-            environment: liveRow?.environment || mergedConv.environment,
-            title: liveRow?.title || mergedConv.title,
-            agent: liveRow?.agent || mergedConv.agent,
-            workspace: liveRow?.workspace || mergedConv.workspace,
-            updatedAt: newlyTranslated.length > 0 ? Date.now() : mergedConv.updatedAt,
-            seenAssistantHashes: plan.legacySeenHashes,
-            syncCursor: mergedCursor,
-            syncedAssistantCount: baseMessages.filter((m) => m.role === 'assistant').length,
-            lastAssistantSignature:
-              newlyTranslated.length > 0
-                ? hashAssistantText(newlyTranslated[newlyTranslated.length - 1].englishText)
-                : mergedConv.lastAssistantSignature,
-            messages: baseMessages
-          }
+          needsPersist = true
         }
 
-        // Keep watching while remote is working OR while post-idle grace ticks remain (catches delayed transcript flushes after `done`)
-        if (activeWatchingSessions.has(sessionId)) {
-          if (isWorking || concurrentSendHappened) {
-            idleGracePolls.set(sessionId, POST_IDLE_GRACE_POLLS)
-          } else if (newlyTranslated.length > 0) {
-            // Reply has landed and been translated; clear active spinner while continuous session monitor keeps watching `updatedAt`
+        // Keep whichever `windowTokens` is further ahead if a concurrent `bilingual.send` updated it,
+        // and strip any legacy `pendingNewUserTurn` / `preSendTokens` fields cleanly.
+        const plannedTokens = plan.nextCursor?.windowTokens ?? []
+        const latestTokens = mergedConv.syncCursor?.windowTokens ?? []
+        let nextWindowTokens = plannedTokens.length > 0 ? plannedTokens : latestTokens
+        if (
+          plannedTokens.length > 0 &&
+          latestTokens.length > plannedTokens.length &&
+          findSuffixPrefixOverlap(plannedTokens, latestTokens) === plannedTokens.length
+        ) {
+          nextWindowTokens = latestTokens
+        }
+        const mergedCursor: SyncCursor | undefined =
+          nextWindowTokens.length > 0 || mergedConv.syncCursor
+            ? { windowTokens: nextWindowTokens.slice(-MAX_WINDOW_TOKENS) }
+            : undefined
+
+        const hadLegacyDeadlockFields = Boolean(
+          mergedConv.syncCursor?.pendingNewUserTurn !== undefined ||
+            mergedConv.syncCursor?.preSendTokens !== undefined
+        )
+        const cursorChanged =
+          hadLegacyDeadlockFields ||
+          JSON.stringify(mergedCursor?.windowTokens ?? null) !==
+            JSON.stringify(mergedConv.syncCursor?.windowTokens ?? null)
+        if (cursorChanged) {
+          needsPersist = true
+        }
+
+        const tailTranslated = newlyTranslated[newlyTranslated.length - 1]?.message
+        mergedConv = {
+          ...mergedConv,
+          environment: liveRow?.environment || mergedConv.environment,
+          title: liveRow?.title || mergedConv.title,
+          agent: liveRow?.agent || mergedConv.agent,
+          workspace: liveRow?.workspace || mergedConv.workspace,
+          updatedAt: newlyTranslated.length > 0 ? Date.now() : mergedConv.updatedAt,
+          seenAssistantHashes: plan.legacySeenHashes,
+          syncCursor: mergedCursor,
+          syncedAssistantCount: baseMessages.filter((m) => m.role === 'assistant').length,
+          lastAssistantSignature: tailTranslated
+            ? hashAssistantText(tailTranslated.englishText)
+            : mergedConv.lastAssistantSignature,
+          messages: baseMessages
+        }
+      }
+
+      // Keep watching while remote is working OR while post-idle grace ticks remain (catches delayed transcript flushes after `done`)
+      if (activeWatchingSessions.has(sessionId)) {
+        if (isWorking || concurrentUserSendAdded) {
+          idleGracePolls.set(sessionId, POST_IDLE_GRACE_POLLS)
+        } else if (newlyTranslated.length > 0) {
+          activeWatchingSessions.delete(sessionId)
+          idleGracePolls.delete(sessionId)
+          ensurePollingLoop()
+        } else if (consumeGracePoll) {
+          const remaining = (idleGracePolls.get(sessionId) ?? POST_IDLE_GRACE_POLLS) - 1
+          if (remaining > 0) {
+            idleGracePolls.set(sessionId, remaining)
+          } else {
             activeWatchingSessions.delete(sessionId)
             idleGracePolls.delete(sessionId)
             ensurePollingLoop()
-          } else {
-            const remaining = (idleGracePolls.get(sessionId) ?? POST_IDLE_GRACE_POLLS) - 1
-            if (remaining > 0) {
-              idleGracePolls.set(sessionId, remaining)
-            } else {
-              activeWatchingSessions.delete(sessionId)
-              idleGracePolls.delete(sessionId)
-              ensurePollingLoop()
-            }
           }
         }
-
-        if (mergedConv && (newlyTranslated.length > 0 || freshMap[sessionId])) {
-          freshMap[sessionId] = mergedConv
-          await saveConversationsUnlocked(freshMap)
-        }
-
-        return {
-          aborted: false as const,
-          syncedCount: newlyTranslated.length,
-          conversation: mergedConv ?? null,
-          summaries: buildSummaries(freshMap),
-          allConversations: freshMap
-        }
-      })
-
-      if (commitResult.aborted) {
-        return { syncedCount: 0, sessionState, conversation: null }
       }
 
-      const hadPriorRetryError = pollRetryState.has(sessionId)
-      pollRetryState.delete(sessionId)
-      pendingRetryChunkCache.delete(sessionId)
-      if (liveRow) {
-        lastSyncedRemoteStamp.set(sessionId, `${sessionState}:${liveRow.updatedAt}`)
+      if (newlyTranslated.length > 0) {
+        handoffBaselineTokens.delete(sessionId)
+        handoffWatchedSessions.delete(sessionId)
       }
 
-      postStateUpdatedSafe({
-        conversations: commitResult.syncedCount > 0 ? commitResult.allConversations : undefined,
-        updatedConversation:
-          commitResult.syncedCount > 0 ? commitResult.conversation : undefined,
-        conversationSummaries:
-          commitResult.syncedCount > 0 ? commitResult.summaries : undefined,
-        sessions: focusState.sessions,
-        activeSessionIds: Array.from(activeWatchingSessions),
-        focusedWorkspaceKey: focusState.focusedWorkspaceKey,
-        focusedWorkspaceName: focusState.focusedWorkspaceName,
-        focusedSessionId: focusState.focusedSessionId,
-        syncError: hadPriorRetryError ? null : undefined
-      })
+      if (mergedConv && needsPersist) {
+        freshMap[sessionId] = mergedConv
+        await saveConversationsUnlocked(freshMap)
+      }
 
-      return stripUndefined({
-        syncedCount: commitResult.syncedCount,
-        sessionState,
-        conversation: commitResult.conversation
-          ? sliceConversationWindow(commitResult.conversation, {
-              maxBytes: MAX_CONV_PAGE_BYTES
-            })
-          : null
-      })
-    } finally {
-      syncingLocks.delete(sessionId)
+      return {
+        aborted: false as const,
+        syncedCount: newlyTranslated.length,
+        conversation: mergedConv ?? null,
+        summaries: buildSummaries(freshMap),
+        allConversations: freshMap
+      }
+    })
+
+    if (commitResult.aborted) {
+      return { syncedCount: 0, sessionState, conversation: null }
     }
+
+    if (newlyTranslated.length > 0) {
+      const tail = newlyTranslated[newlyTranslated.length - 1]
+      if (tail.isSettledWorkingTail) {
+        settledTailTranslations.set(sessionId, {
+          englishText: tail.message.englishText,
+          messageId: tail.message.id
+        })
+      } else {
+        settledTailTranslations.delete(sessionId)
+      }
+    }
+
+    const hadPriorRetryError = pollRetryState.has(sessionId)
+    pollRetryState.delete(sessionId)
+    pendingRetryChunkCache.delete(sessionId)
+    if (liveRow) {
+      lastSyncedRemoteStamp.set(sessionId, `${sessionState}:${liveRow.updatedAt}`)
+    }
+
+    postStateUpdatedSafe({
+      conversations: commitResult.syncedCount > 0 ? commitResult.allConversations : undefined,
+      updatedConversation:
+        commitResult.syncedCount > 0 ? commitResult.conversation : undefined,
+      conversationSummaries:
+        commitResult.syncedCount > 0 ? commitResult.summaries : undefined,
+      sessions: focusState.sessions,
+      activeSessionIds: Array.from(activeWatchingSessions),
+      focusedWorkspaceKey: focusState.focusedWorkspaceKey,
+      focusedWorkspaceName: focusState.focusedWorkspaceName,
+      focusedSessionId: focusState.focusedSessionId,
+      syncError: hadPriorRetryError ? null : undefined
+    })
+
+    return stripUndefined({
+      syncedCount: commitResult.syncedCount,
+      sessionState,
+      skippedStreamingTail: skippedStreamingTail ? true : undefined,
+      conversation: commitResult.conversation
+        ? sliceConversationWindow(commitResult.conversation, {
+            maxBytes: MAX_CONV_PAGE_BYTES
+          })
+        : null
+    })
+  }
+
+  async function syncOneSession(
+    sessionId: string,
+    environment?: string,
+    options?: { mode?: 'auto' | 'backfill'; consumeGracePoll?: boolean }
+  ): Promise<{
+    syncedCount: number
+    sessionState: string
+    skippedStreamingTail?: boolean
+    conversation: ConversationRecord | null
+  }> {
+    const requestedMode = options?.mode ?? 'auto'
+    const consumeGracePoll = Boolean(options?.consumeGracePoll)
+    const existingSync = inFlightSyncs.get(sessionId)
+    if (existingSync) {
+      if (requestedMode === 'backfill' || existingSync.pendingMode === null) {
+        existingSync.pendingMode = requestedMode
+      }
+      if (environment) {
+        existingSync.pendingEnv = environment
+      }
+      return await existingSync.promise
+    }
+
+    const epochAtStart = sessionDeleteEpoch.get(sessionId) ?? 0
+    const syncEntry: {
+      promise: Promise<{
+        syncedCount: number
+        sessionState: string
+        skippedStreamingTail?: boolean
+        conversation: ConversationRecord | null
+      }>
+      pendingMode: 'auto' | 'backfill' | null
+      pendingEnv?: string
+    } = {
+      promise: Promise.resolve({ syncedCount: 0, sessionState: 'waiting', conversation: null }),
+      pendingMode: null,
+      pendingEnv: environment
+    }
+
+    syncEntry.promise = (async () => {
+      try {
+        let totalSynced = 0
+        let curMode: 'auto' | 'backfill' = requestedMode
+        let curEnv = environment
+        let latestOut = await runSingleSyncPass(
+          sessionId,
+          curEnv,
+          curMode,
+          epochAtStart,
+          consumeGracePoll
+        )
+        totalSynced += latestOut.syncedCount
+
+        let extraRuns = 0
+        while (
+          syncEntry.pendingMode !== null &&
+          extraRuns < 2 &&
+          !disposed &&
+          (sessionDeleteEpoch.get(sessionId) ?? 0) === epochAtStart
+        ) {
+          curMode = syncEntry.pendingMode
+          curEnv = syncEntry.pendingEnv ?? curEnv
+          syncEntry.pendingMode = null
+          extraRuns += 1
+          latestOut = await runSingleSyncPass(sessionId, curEnv, curMode, epochAtStart, false)
+          totalSynced += latestOut.syncedCount
+        }
+
+        return stripUndefined({
+          ...latestOut,
+          syncedCount: totalSynced
+        })
+      } finally {
+        inFlightSyncs.delete(sessionId)
+      }
+    })()
+
+    inFlightSyncs.set(sessionId, syncEntry)
+    return await syncEntry.promise
   }
 
   /**
@@ -1607,7 +2148,7 @@ function findWindowOverlapWithWorkingTail(
       }
 
       const conv = storedMap[sid]
-      const isTracked = Boolean(conv)
+      const isTracked = Boolean(conv) || handoffWatchedSessions.has(sid)
       if (s.state === 'working' && (isTracked || s.isFocusedWorkspace)) {
         watchSessionContinuously(sid)
         continue
@@ -1616,7 +2157,10 @@ function findWindowOverlapWithWorkingTail(
       if (isTracked) {
         const stamp = `${s.state}:${s.updatedAt}`
         const prevStamp = lastSyncedRemoteStamp.get(sid)
-        if (conv.syncCursor?.pendingNewUserTurn || prevStamp !== stamp) {
+        const hasLegacyDeadlockCursor = Boolean(
+          conv?.syncCursor?.pendingNewUserTurn || conv?.syncCursor?.preSendTokens
+        )
+        if (hasLegacyDeadlockCursor || prevStamp !== stamp) {
           void syncOneSession(sid, s.environment).catch((err) => {
             void handleBackgroundSyncFailure(sid, err)
           })
@@ -1742,7 +2286,11 @@ function findWindowOverlapWithWorkingTail(
       const targets = new Set<string>(activeWatchingSessions)
       if (orcaSid) {
         const storedMap = await withStorageLock(() => loadConversationsUnlocked()).catch(() => ({}))
-        if (activeWatchingSessions.has(orcaSid) || Boolean(storedMap[orcaSid])) {
+        if (
+          activeWatchingSessions.has(orcaSid) ||
+          handoffWatchedSessions.has(orcaSid) ||
+          Boolean(storedMap[orcaSid])
+        ) {
           targets.add(orcaSid)
         }
       }
@@ -1804,16 +2352,23 @@ function findWindowOverlapWithWorkingTail(
       usedConvBytes += itemBytes
     }
 
+    const cachedDrafts = snapshotDraftsForWire(focusState.focusedSessionId)
     return stripUndefined({
       sessions: focusState.sessions,
       conversations: windowedConversations,
       conversationSummaries: summaries,
+      drafts: Object.keys(cachedDrafts).length > 0 ? cachedDrafts : undefined,
       activeSessionIds: Array.from(activeWatchingSessions),
       focusedWorkspaceKey: focusState.focusedWorkspaceKey,
       focusedWorkspaceName: focusState.focusedWorkspaceName,
       focusedSessionId: focusState.focusedSessionId,
       config: cfg.view
     })
+  })
+
+  orca.panels.handle('bilingual.saveDrafts', async (input) => {
+    const savedCount = applyDraftCacheUpdates(input?.updates ?? {})
+    return { ok: true as const, savedCount }
   })
 
   orca.panels.handle('bilingual.getConversationPage', async (input) => {
@@ -1928,6 +2483,8 @@ function findWindowOverlapWithWorkingTail(
 
   orca.panels.handle('bilingual.refreshSessions', async (input) => {
     const focusState = await resolveSessionsAndFocus()
+    const autoSwitchSessionId =
+      focusState.newlyCreatedSessionId ?? focusState.nativeReadTransitionSid ?? undefined
     let syncedNewReplies = 0
     if (input?.syncSessionId && input.syncSessionId !== 'new') {
       const syncRes = await syncOneSession(input.syncSessionId).catch(() => null)
@@ -1938,15 +2495,25 @@ function findWindowOverlapWithWorkingTail(
       activeSessionIds: Array.from(activeWatchingSessions),
       focusedWorkspaceKey: focusState.focusedWorkspaceKey,
       focusedWorkspaceName: focusState.focusedWorkspaceName,
-      focusedSessionId: focusState.focusedSessionId
+      focusedSessionId: focusState.focusedSessionId,
+      autoSwitchSessionId
     })
-    return {
+    return stripUndefined({
       sessions: focusState.sessions,
       focusedWorkspaceKey: focusState.focusedWorkspaceKey,
       focusedWorkspaceName: focusState.focusedWorkspaceName,
       focusedSessionId: focusState.focusedSessionId,
+      autoSwitchSessionId,
       syncedNewReplies
-    }
+    })
+  })
+
+  orca.panels.handle('bilingual.copyText', async ({ sessionId, text }) => {
+    const lossless =
+      sessionId && handoffFullEnglishCache.has(sessionId)
+        ? handoffFullEnglishCache.get(sessionId)!
+        : text
+    return stripUndefined(await copyFn(lossless))
   })
 
   orca.panels.handle('bilingual.send', async ({ sessionId, environment, agent, sourceText }) => {
@@ -1977,6 +2544,75 @@ function findWindowOverlapWithWorkingTail(
     let preSendTokens: string[] = []
     const preSendHashes = new Set<string>()
 
+    const buildBotHandoffResult = async (
+      reason: 'proactive_bot_session' | 'host_bot_request_type',
+      focusSnapshot: Awaited<ReturnType<typeof resolveSessionsAndFocus>>
+    ) => {
+      if (handoffFullEnglishCache.size >= 40 && !handoffFullEnglishCache.has(sessionId)) {
+        const oldestKey = handoffFullEnglishCache.keys().next().value
+        if (oldestKey) handoffFullEnglishCache.delete(oldestKey)
+      }
+      handoffFullEnglishCache.set(sessionId, englishCore)
+      handoffWatchedSessions.add(sessionId)
+      pollRetryState.delete(sessionId)
+      retryExhaustedAtUpdatedAt.delete(sessionId)
+
+      const liveRow = focusSnapshot.sessions.find((s) => s.orcaSessionId === sessionId)
+      if (liveRow) {
+        lastSyncedRemoteStamp.set(sessionId, `${liveRow.state}:${liveRow.updatedAt}`)
+      }
+
+      const existingConv = await withStorageLock(async () => {
+        const map = await loadConversationsUnlocked()
+        const cur = map[sessionId]
+        if (!cur) {
+          handoffBaselineTokens.set(sessionId, preSendTokens)
+        }
+        return cur ?? null
+      })
+
+      const copyRes = await copyFn(englishCore)
+      const { slice: wireEnglish, nextOffset } = takeMaxJsonUtf8Prefix(
+        englishCore,
+        0,
+        200 * 1024
+      )
+      const englishTruncated = nextOffset < englishCore.length
+      const { slice: wireSource } = takeMaxJsonUtf8Prefix(trimmedSource, 0, 96 * 1024)
+
+      const botHandoff: BotHandoffPayload = stripUndefined({
+        sessionId,
+        botName: liveRow?.botName || runtimeBotSessionIds.get(sessionId) || liveRow?.workspace || undefined,
+        sourceText: wireSource,
+        englishText: wireEnglish,
+        englishTruncated: englishTruncated ? true : undefined,
+        copied: copyRes.copied,
+        copyError: copyRes.copied ? undefined : copyRes.error,
+        reason,
+        createdAt: Date.now()
+      })
+
+      const windowedExisting = existingConv
+        ? sliceConversationWindow(existingConv, { maxBytes: 320 * 1024 })
+        : null
+
+      postStateUpdatedSafe({
+        sessions: focusSnapshot.sessions,
+        activeSessionIds: Array.from(activeWatchingSessions),
+        focusedWorkspaceKey: focusSnapshot.focusedWorkspaceKey,
+        focusedWorkspaceName: focusSnapshot.focusedWorkspaceName,
+        syncError: null
+      })
+
+      return stripUndefined({
+        mode: 'bot_handoff' as const,
+        sessionId,
+        conversation: windowedExisting,
+        sessions: focusSnapshot.sessions,
+        botHandoff
+      })
+    }
+
     if (sessionId === 'new') {
       const chosenAgent = agent || cfg.view.defaultAgent || 'claude'
       const launchRes = await cli.launchChat({
@@ -1987,9 +2623,15 @@ function findWindowOverlapWithWorkingTail(
       targetSessionId = launchRes.sessionId
       targetEnv = launchRes.environment
     } else {
-      const priorRead = await cli.readSession(sessionId, 100, environment).catch(() => null)
+      const [preFocusState, priorRead] = await Promise.all([
+        resolveSessionsAndFocus(),
+        cli.readSession(sessionId, 100, environment).catch(() => null)
+      ])
       if (priorRead) {
-        const completed = extractCompletedMessages(priorRead.entries, false)
+        const completed = extractCompletedMessages(
+          priorRead.entries,
+          priorRead.state === 'working'
+        )
         preSendTokens = completed.map((x) => x.token).slice(-MAX_WINDOW_TOKENS)
         for (const item of completed) {
           if (item.role === 'assistant') {
@@ -1997,11 +2639,51 @@ function findWindowOverlapWithWorkingTail(
           }
         }
       }
-      await cli.sendToChat({
-        sessionId,
-        englishPrompt: englishCore,
-        environment
-      })
+
+      const preLiveRow = preFocusState.sessions.find((s) => s.orcaSessionId === sessionId)
+      const proactivelyKnownBot = Boolean(
+        preLiveRow?.isBot ||
+          runtimeBotSessionIds.has(sessionId) ||
+          (preLiveRow?.worktreeId && runtimeBotWorkspaceIds.has(preLiveRow.worktreeId))
+      )
+
+      if (proactivelyKnownBot) {
+        return await buildBotHandoffResult('proactive_bot_session', preFocusState)
+      }
+
+      try {
+        await cli.sendToChat({
+          sessionId,
+          englishPrompt: englishCore,
+          environment
+        })
+      } catch (sendErr) {
+        if (isBotRequestTypeError(sendErr)) {
+          const inferredBotName = preLiveRow?.botName || preLiveRow?.workspace || undefined
+          runtimeBotSessionIds.set(sessionId, inferredBotName)
+          if (preLiveRow?.worktreeId?.startsWith('folder:')) {
+            runtimeBotWorkspaceIds.set(preLiveRow.worktreeId, inferredBotName)
+          }
+          const patchedSessions = preFocusState.sessions.map((s) => {
+            if (
+              s.orcaSessionId === sessionId ||
+              (preLiveRow?.worktreeId?.startsWith('folder:') && s.worktreeId === preLiveRow.worktreeId)
+            ) {
+              return stripUndefined({
+                ...s,
+                isBot: true,
+                botName: s.botName || inferredBotName || s.workspace || undefined
+              })
+            }
+            return s
+          })
+          return await buildBotHandoffResult('host_bot_request_type', {
+            ...preFocusState,
+            sessions: patchedSessions
+          })
+        }
+        throw sendErr
+      }
     }
 
     const sendCompletedAt = Date.now()
@@ -2037,9 +2719,7 @@ function findWindowOverlapWithWorkingTail(
         sessionId === 'new'
           ? { windowTokens: [] }
           : {
-              windowTokens: baseWindowTokens,
-              pendingNewUserTurn: true,
-              preSendTokens: baseWindowTokens
+              windowTokens: baseWindowTokens.slice(-MAX_WINDOW_TOKENS)
             }
 
       const nextConv: ConversationRecord = existing
@@ -2076,6 +2756,11 @@ function findWindowOverlapWithWorkingTail(
       }
     })
 
+    applyDraftCacheUpdates(
+      sessionId === targetSessionId
+        ? { [sessionId]: '' }
+        : { [sessionId]: '', [targetSessionId]: '' }
+    )
     watchSessionContinuously(targetSessionId)
 
     const windowedUpdated = sliceConversationWindow(updatedConv, {
@@ -2103,10 +2788,10 @@ function findWindowOverlapWithWorkingTail(
     })
   })
 
-  orca.panels.handle('bilingual.syncSession', async ({ sessionId, environment }) => {
+  orca.panels.handle('bilingual.syncSession', async ({ sessionId, environment, mode }) => {
     pollRetryState.delete(sessionId)
     retryExhaustedAtUpdatedAt.delete(sessionId)
-    return await syncOneSession(sessionId, environment)
+    return await syncOneSession(sessionId, environment, { mode })
   })
 
   orca.panels.handle('bilingual.deleteHistory', async ({ sessionId }) => {
@@ -2121,10 +2806,15 @@ function findWindowOverlapWithWorkingTail(
       sessionDeleteEpoch.set(sessionId, (sessionDeleteEpoch.get(sessionId) ?? 0) + 1)
       activeWatchingSessions.delete(sessionId)
       idleGracePolls.delete(sessionId)
+      handoffWatchedSessions.delete(sessionId)
+      handoffBaselineTokens.delete(sessionId)
+      handoffFullEnglishCache.delete(sessionId)
       pollRetryState.delete(sessionId)
       pendingRetryChunkCache.delete(sessionId)
       retryExhaustedAtUpdatedAt.delete(sessionId)
       lastSyncedRemoteStamp.delete(sessionId)
+      workingTailObservations.delete(sessionId)
+      settledTailTranslations.delete(sessionId)
       ensurePollingLoop()
 
       const conversations = await loadConversationsUnlocked()
@@ -2267,8 +2957,16 @@ function findWindowOverlapWithWorkingTail(
       clearInterval(focusPollTimer)
       focusPollTimer = null
     }
+    inFlightSyncs.clear()
+    draftCacheEntries.clear()
+    draftCacheLoaded = false
     activeWatchingSessions.clear()
     idleGracePolls.clear()
+    handoffWatchedSessions.clear()
+    handoffBaselineTokens.clear()
+    handoffFullEnglishCache.clear()
+    runtimeBotSessionIds.clear()
+    runtimeBotWorkspaceIds.clear()
     pollRetryState.clear()
     pendingRetryChunkCache.clear()
     retryExhaustedAtUpdatedAt.clear()

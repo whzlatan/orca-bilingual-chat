@@ -2,6 +2,7 @@
 // Covers code-block preservation, sliding-window + identical multi-turn replies, concurrent send/sync/delete fencing,
 // bounded polling retries, fail-closed `agent.prompt.before` hook, >1.2 MiB lossless history paging within 256 KiB / 1 MiB
 // IPC caps, non-`local` install keys, explicit CSV import, keyring fallback/deletion, temp file cleanup, and log redaction.
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -22,14 +23,38 @@ import {
   translateMarkdown
 } from './translator'
 import {
+  createOrcaCliAdapter,
   detectPluginKeyFromPath,
+  isBotRequestTypeError,
+  isBotWorkspacePath,
   isOfflineCheckProcess,
+  OrcaCliError,
   selectInstalledPluginKey,
   writeSecureTempPromptFile,
   type OrcaCliAdapter,
   type ReadChatEntry
 } from './orca-cli'
 import type { BilingualMessage, ConversationRecord } from './protocol'
+
+test('routes sidebar user replies back to the current chat', async () => {
+  const englishPrompt = 'Check the result.\n\n```text\nresult\n```'
+  let deliveredPrompt = ''
+  const cli = createOrcaCliAdapter({
+    execFileFn: (_bin, args, _opts, callback) => {
+      assert.deepEqual(args.slice(0, 2), ['orchestration', 'send'])
+      assert.equal(args[args.indexOf('--from') + 1], 'user')
+      const bodyFile = args[args.indexOf('--body-file') + 1]
+      deliveredPrompt = fs.readFileSync(bodyFile, 'utf8')
+      callback(null, JSON.stringify({ ok: true, result: {} }), '')
+    }
+  })
+
+  await cli.sendToChat({ sessionId: 'test-chat', englishPrompt, environment: 'local' })
+
+  assert.match(deliveredPrompt, /Respond in the current chat\./)
+  assert.match(deliveredPrompt, /Ignore the Orca mailbox reply hint/)
+  assert.equal(deliveredPrompt.slice(-englishPrompt.length), englishPrompt)
+})
 
 const HOST_POST_LIMIT_BYTES = 256 * 1024
 const HOST_REQUEST_LIMIT_BYTES = 1024 * 1024
@@ -419,7 +444,7 @@ test('serializes concurrent sync/send/deleteHistory without lost updates or post
     sessionId: 'race-sess',
     sourceText: '并发发送的新一轮追问'
   })
-  assert.equal(concurrentSend.conversation.messages.length, 1)
+  assert.equal(concurrentSend.conversation?.messages.length, 1)
   resumeHeldTranslation?.()
   const finishedSync = await inFlightSync
   assert.equal(finishedSync.syncedCount, 1)
@@ -546,8 +571,16 @@ test('performs bounded polling retries on timeout/503 and posts error + cleared 
     { kind: 'message', role: 'assistant', text: 'English reply waiting for back-translation.' }
   ]
 
-  // Wait long enough for 3 bounded retry attempts (35ms + 70ms + 140ms)
-  await new Promise((r) => setTimeout(r, 380))
+  // Wait deterministically for the 3 bounded retry attempts (35ms + 70ms + 140ms) to settle
+  for (let step = 0; step < 80; step++) {
+    const settledExhausted = worker.posts.some(
+      (p) =>
+        p.event === 'bilingual.stateUpdated' &&
+        (p.payload as { syncError?: { retrying?: boolean } | null })?.syncError?.retrying === false
+    )
+    if (settledExhausted) break
+    await new Promise((r) => setTimeout(r, 25))
+  }
 
   const errorPosts = worker.posts
     .filter((p) => p.event === 'bilingual.stateUpdated')
@@ -801,7 +834,7 @@ test('preserves >1.2 MiB history losslessly while keeping all posts <256 KiB and
     sourceText: '在超长历史会话中继续追加第 62 条消息'
   })
   assert.ok(byteLen(sendRes) < HOST_REQUEST_LIMIT_BYTES)
-  assert.equal(sendRes.conversation.totalMessageCount, 62)
+  assert.equal(sendRes.conversation?.totalMessageCount, 62)
 
   for (const post of worker.posts) {
     const size = byteLen(post.payload)
@@ -1573,7 +1606,15 @@ test('handles near-256KiB boundaries, >256KiB single messages, multi-session cum
     receivedAt: Date.now()
   })
   state1 = 'done'
-  await new Promise((r) => setTimeout(r, 200))
+  for (let step = 0; step < 60; step++) {
+    const recovered = worker1.posts.some(
+      (p) =>
+        (p.payload as { updatedConversation?: { sessionId?: string } })?.updatedConversation
+          ?.sessionId === sid1
+    )
+    if (recovered) break
+    await new Promise((r) => setTimeout(r, 25))
+  }
 
   // Every earlier chunk MUST have been called over HTTP AT MOST ONCE (0 redundant network retries!), and only the final failed chunk retried once (2 total)
   for (const [chunkSrc, count] of chunkHttpCallCounts.entries()) {
@@ -1696,3 +1737,940 @@ test('handles near-256KiB boundaries, >256KiB single messages, multi-session cum
   await worker2.deactivate()
 })
 
+test('identifies Bot Home Chat, secondary Bot chats, and remounted Bot folders while keeping normal Git & folder Agent sends intact and preventing source leakage', async () => {
+  // Verify pure path & error classifiers
+  assert.equal(isBotWorkspacePath('C:\\Users\\synthetic\\.orca\\bots\\triage-bot'), true)
+  assert.equal(isBotWorkspacePath('/Users/synthetic/.orca-12ab34cd/bots/release-bot/'), true)
+  assert.equal(isBotWorkspacePath('C:\\Users\\synthetic\\AppData\\Roaming\\orca\\bots\\ops'), true)
+  assert.equal(isBotWorkspacePath('C:\\Users\\synthetic\\projects\\my-bot-app'), false)
+  assert.equal(
+    isBotWorkspacePath('D:\\remounted\\custom-bot', {
+      checkDiskMarkers: true,
+      fsExistsFn: (p) => p.endsWith('bot.json') || p.endsWith('SOUL.md')
+    }),
+    true
+  )
+  assert.equal(
+    isBotRequestTypeError(
+      new OrcaCliError(
+        'A bot takes --type status (information: no job, nothing comes back), --type question (it answers you) or --type handoff (it takes over the job), so send it again as one of those.',
+        'bot_request_type'
+      )
+    ),
+    true
+  )
+  assert.equal(
+    isBotRequestTypeError(
+      new OrcaCliError('synth-bot is paused, so do the work yourself.', 'bot_paused')
+    ),
+    false
+  )
+
+  const capturedSendArgvs: string[][] = []
+  const copiedPayloads: string[] = []
+  let failTranslation = false
+
+  const realAdapter = createOrcaCliAdapter({
+    fsExistsFn: (target) =>
+      target.replace(/\\/g, '/').startsWith('D:/remounted/ops-bot') &&
+      (target.endsWith('bot.json') || target.endsWith('SOUL.md')),
+    execFileFn: (_bin, args, _opts, cb) => {
+      const argv = [...args]
+      if (argv[0] === 'environment' && argv[1] === 'list') {
+        cb(null, JSON.stringify({ ok: true, result: { environments: [] } }), '')
+        return
+      }
+      if (argv[0] === 'worktree' && argv[1] === 'ps') {
+        cb(
+          null,
+          JSON.stringify({
+            ok: true,
+            result: {
+              worktrees: [
+                {
+                  isActive: true,
+                  worktreeId: 'git:feature-repo',
+                  displayName: 'feature-repo',
+                  path: 'C:\\synthetic\\feature-repo',
+                  agents: [{ orcaSessionId: 'sess-git-agent', updatedAt: 1795800100000 }]
+                },
+                {
+                  isActive: false,
+                  worktreeId: 'folder:plain-notes',
+                  displayName: 'plain-notes',
+                  path: 'C:\\synthetic\\plain-notes',
+                  agents: [{ orcaSessionId: 'sess-folder-agent', updatedAt: 1795800090000 }]
+                },
+                {
+                  isActive: false,
+                  worktreeId: 'folder:bot-triage-ws',
+                  displayName: 'triage-bot',
+                  path: 'C:\\Users\\synthetic\\.orca\\bots\\triage-bot',
+                  agents: [
+                    { orcaSessionId: 'sess-bot-home', updatedAt: 1795800080000 },
+                    { orcaSessionId: 'sess-bot-secondary', updatedAt: 1795800070000 }
+                  ]
+                }
+              ]
+            }
+          }),
+          ''
+        )
+        return
+      }
+      if (argv[0] === 'agent' && argv[1] === 'list') {
+        cb(
+          null,
+          JSON.stringify({
+            ok: true,
+            result: {
+              agents: [
+                {
+                  orcaSessionId: 'sess-git-agent',
+                  kind: 'chat',
+                  agent: 'claude',
+                  state: 'waiting',
+                  workspace: 'feature-repo',
+                  worktreeId: 'git:feature-repo',
+                  title: 'Git Coding Chat',
+                  updatedAt: 1795800100000
+                },
+                {
+                  orcaSessionId: 'sess-folder-agent',
+                  kind: 'chat',
+                  agent: 'codex',
+                  state: 'waiting',
+                  workspace: 'plain-notes',
+                  worktreeId: 'folder:plain-notes',
+                  title: 'Plain Folder Chat',
+                  updatedAt: 1795800090000
+                },
+                {
+                  orcaSessionId: 'sess-bot-home',
+                  kind: 'chat',
+                  agent: 'claude',
+                  state: 'waiting',
+                  workspace: 'triage-bot',
+                  worktreeId: 'folder:bot-triage-ws',
+                  title: 'Home Chat',
+                  updatedAt: 1795800080000
+                },
+                {
+                  orcaSessionId: 'sess-bot-secondary',
+                  kind: 'chat',
+                  agent: 'claude',
+                  state: 'waiting',
+                  workspace: 'triage-bot',
+                  worktreeId: 'folder:bot-triage-ws',
+                  title: 'Side Thread #2',
+                  updatedAt: 1795800070000
+                },
+                {
+                  orcaSessionId: 'sess-bot-remounted',
+                  kind: 'chat',
+                  agent: 'claude',
+                  state: 'waiting',
+                  workspace: 'ops-bot',
+                  worktreeId: 'folder:bot-remount-ws',
+                  title: 'Remounted Home Chat',
+                  updatedAt: 1795800060000
+                }
+              ]
+            }
+          }),
+          ''
+        )
+        return
+      }
+      if (argv[0] === 'agent' && argv[1] === 'read') {
+        cb(
+          null,
+          JSON.stringify({
+            ok: true,
+            result: { kind: 'chat', agent: 'claude', state: 'waiting', entries: [] }
+          }),
+          ''
+        )
+        return
+      }
+      if (argv[0] === 'orchestration' && argv[1] === 'send') {
+        capturedSendArgvs.push(argv)
+        cb(null, JSON.stringify({ ok: true, result: { messageId: 'msg_ok' } }), '')
+        return
+      }
+      cb(new Error('Unexpected CLI argv: ' + argv.join(' ')), '', '')
+    }
+  })
+
+  const host = mockHost({
+    secrets: { dashscopeApiKey: 'sk-bot-route-test-123456' },
+    results: {
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'folder:bot-remount-ws',
+            kind: 'folder',
+            name: 'ops-bot',
+            path: 'D:\\remounted\\ops-bot',
+            branch: null,
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  let cleanup: (() => void) | null = null
+  const worker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        cleanup = createWorkerRuntime(orca, {
+          cli: realAdapter,
+          pollIntervalMs: 60000,
+          fsExistsFn: (target) =>
+            target.replace(/\\/g, '/').startsWith('D:/remounted/ops-bot') &&
+            (target.endsWith('bot.json') || target.endsWith('SOUL.md')),
+          copyToClipboard: async (text) => {
+            copiedPayloads.push(text)
+            return { copied: true }
+          },
+          httpPostJson: async (_url, _headers, body) => {
+            if (failTranslation) {
+              return { status: 502, text: 'Bad Gateway' }
+            }
+            const parsed = JSON.parse(body)
+            return {
+              status: 200,
+              text: JSON.stringify({
+                choices: [{ message: { content: `[PURE-EN] ${parsed.messages[0].content}` } }]
+              })
+            }
+          }
+        })
+      },
+      deactivate() {
+        if (cleanup) cleanup()
+      }
+    },
+    { host }
+  )
+
+  const state = await worker.request('bilingual.getState')
+  const byId = new Map(state.sessions.map((s) => [s.orcaSessionId, s]))
+  assert.equal(byId.get('sess-git-agent')?.isBot, undefined)
+  assert.equal(byId.get('sess-folder-agent')?.isBot, undefined)
+  assert.equal(byId.get('sess-bot-home')?.isBot, true)
+  assert.equal(byId.get('sess-bot-home')?.botName, 'triage-bot')
+  assert.equal(byId.get('sess-bot-secondary')?.isBot, true, 'Secondary Bot chat must be marked isBot!')
+  assert.equal(byId.get('sess-bot-remounted')?.isBot, true, 'Remounted Bot folder must be marked isBot!')
+  assert.equal(byId.get('sess-bot-remounted')?.botName, 'ops-bot')
+
+  // 1. Normal Git & plain folder Agent sessions send directly via `orchestration send` without `--type`
+  const gitSend = await worker.request('bilingual.send', {
+    sessionId: 'sess-git-agent',
+    sourceText: '修复虚构模块的类型推断'
+  })
+  assert.equal(gitSend.mode ?? 'sent', 'sent')
+  assert.equal(gitSend.conversation?.messages.length, 1)
+
+  const folderSend = await worker.request('bilingual.send', {
+    sessionId: 'sess-folder-agent',
+    sourceText: '整理虚构笔记目录结构'
+  })
+  assert.equal(folderSend.mode ?? 'sent', 'sent')
+  assert.equal(capturedSendArgvs.length, 2)
+  assert.equal(capturedSendArgvs[0].includes('--type'), false)
+  assert.equal(capturedSendArgvs[1].includes('--type'), false)
+
+  // 2. Bot Home Chat, secondary Bot chat, and remounted Bot chat NEVER call `orchestration send` (no status/question/handoff downgrade!)
+  //    and NEVER write fake sent history, while translating & copying pure English!
+  for (const botSid of ['sess-bot-home', 'sess-bot-secondary', 'sess-bot-remounted']) {
+    const res = await worker.request('bilingual.send', {
+      sessionId: botSid,
+      sourceText: `发往 ${botSid} 的虚构中文消息`
+    })
+    assert.equal(res.mode, 'bot_handoff')
+    assert.equal(res.message, undefined)
+    assert.equal(res.conversation, null)
+    assert.equal(res.botHandoff?.reason, 'proactive_bot_session')
+    assert.equal(res.botHandoff?.copied, true)
+    assert.equal(res.botHandoff?.englishText, `[PURE-EN] 发往 ${botSid} 的虚构中文消息`)
+  }
+  assert.equal(capturedSendArgvs.length, 2, 'Bot sends must NOT invoke orchestration send!')
+  assert.equal(copiedPayloads.length, 3)
+
+  const afterBotSnap = await worker.request('bilingual.getState')
+  assert.equal(afterBotSnap.conversations['sess-bot-home'], undefined, 'Must NOT write fake history!')
+  assert.equal(afterBotSnap.conversations['sess-bot-secondary'], undefined)
+  assert.equal(afterBotSnap.conversations['sess-bot-remounted'], undefined)
+
+  // 3. Source-language leakage prevention: if translation fails on Bot session, neither CLI nor clipboard receives raw Chinese!
+  failTranslation = true
+  await assert.rejects(() =>
+    worker.request('bilingual.send', {
+      sessionId: 'sess-bot-home',
+      sourceText: '绝不能泄露到剪贴板或模型的中文原文'
+    })
+  )
+  assert.equal(capturedSendArgvs.length, 2)
+  assert.equal(copiedPayloads.length, 3, 'Failed translation must NOT copy source text to clipboard!')
+
+  await worker.deactivate()
+})
+
+test('handles unknown target rejected with bot_request_type without re-translating or retrying, preserves non-bot errors, and auto-back-translates Bot replies', async () => {
+  let sendAttempts = 0
+  let translationCalls = 0
+  const copiedTexts: string[] = []
+  let unknownBotState = 'waiting'
+  let unknownBotUpdatedAt = 1795810000000
+  let unknownBotEntries: ReadChatEntry[] = [
+    { kind: 'message', role: 'user', text: 'Earlier owner prompt' },
+    { kind: 'message', role: 'assistant', text: 'Earlier pre-handoff bot answer.' }
+  ]
+
+const synthUnknownBotUuid = '33333333-3333-4333-8333-333333333333'
+  const fakeCli = makeFakeCli({
+    async listSessions() {
+      return [
+        {
+          orcaSessionId: synthUnknownBotUuid,
+          environment: 'remote-box',
+          kind: 'chat',
+          agent: 'claude',
+          state: unknownBotState,
+          workspace: 'mystery-bot',
+          worktreeId: null, // Simulate missing workspace path/id metadata before first send
+          title: 'Remote Mystery Chat',
+          updatedAt: unknownBotUpdatedAt,
+          isFocusedWorkspace: true
+        },
+        {
+          orcaSessionId: 'paused-or-dead-sid',
+          environment: 'local',
+          kind: 'chat',
+          agent: 'claude',
+          state: 'waiting',
+          workspace: 'broken-ws',
+          worktreeId: 'git:broken-ws',
+          title: 'Broken Session',
+          updatedAt: 1795809000000,
+          isFocusedWorkspace: false
+        }
+      ]
+    },
+    async readSession(sid) {
+      return {
+        orcaSessionId: sid,
+        kind: 'chat',
+        agent: 'claude',
+        state: unknownBotState,
+        entries: sid === synthUnknownBotUuid ? unknownBotEntries : []
+      }
+    },
+    async sendToChat({ sessionId }) {
+      sendAttempts += 1
+      if (sessionId === synthUnknownBotUuid) {
+        throw new OrcaCliError(
+          'A bot takes --type status (information: no job, nothing comes back), --type question (it answers you) or --type handoff (it takes over the job), so send it again as one of those.',
+          'bot_request_type'
+        )
+      }
+      throw new OrcaCliError('No Orca agent session paused-or-dead-sid exists on this host.', 'unknown_session')
+    }
+  })
+
+  const host = mockHost({
+    secrets: { dashscopeApiKey: 'sk-unknown-bot-key-9999' }
+  })
+
+  let cleanup: (() => void) | null = null
+  const worker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        cleanup = createWorkerRuntime(orca, {
+          cli: fakeCli,
+          pollIntervalMs: 60000,
+          copyToClipboard: async (text) => {
+            copiedTexts.push(text)
+            return { copied: true }
+          },
+          httpPostJson: async (_url, _headers, body) => {
+            translationCalls += 1
+            const req = JSON.parse(body)
+            const target = req.translation_options.target_lang
+            const content: string = req.messages[0].content
+            return {
+              status: 200,
+              text: JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: target === 'English' ? `[EN-BOT] ${content}` : `【中文回译】${content}`
+                    }
+                  }
+                ]
+              })
+            }
+          }
+        })
+      },
+      deactivate() {
+        if (cleanup) cleanup()
+      }
+    },
+    { host }
+  )
+
+  // 1. First send to unknown Bot session hits `bot_request_type` -> translates ONCE, attempts send ONCE,
+  //    converts cleanly to `bot_handoff`, caches session as `isBot: true`, and writes ZERO fake history!
+  const firstHandoff = await worker.request('bilingual.send', {
+    sessionId: synthUnknownBotUuid,
+    sourceText: '第一次向未知 Bot 发送虚构问题'
+  })
+  assert.equal(firstHandoff.mode, 'bot_handoff')
+  assert.equal(firstHandoff.botHandoff?.reason, 'host_bot_request_type')
+  assert.equal(firstHandoff.botHandoff?.englishText, '[EN-BOT] 第一次向未知 Bot 发送虚构问题')
+  assert.equal(translationCalls, 1, 'Must NOT duplicate translation when host rejects with bot_request_type!')
+  assert.equal(sendAttempts, 1, 'Must NOT retry sendToChat on bot_request_type!')
+  assert.equal(copiedTexts.length, 1)
+  assert.equal(
+    firstHandoff.sessions.find((s) => s.orcaSessionId === synthUnknownBotUuid)?.isBot,
+    true,
+    'Session must be dynamically marked isBot after host bot_request_type refusal!'
+  )
+
+  // 2. Second attempt (`多次尝试`) + `copyText` on the same session skips `sendToChat` completely!
+  const secondHandoff = await worker.request('bilingual.send', {
+    sessionId: synthUnknownBotUuid,
+    sourceText: '第二次修改后的虚构问题'
+  })
+  assert.equal(secondHandoff.mode, 'bot_handoff')
+  assert.equal(secondHandoff.botHandoff?.reason, 'proactive_bot_session')
+  assert.equal(sendAttempts, 1, 'Subsequent attempts must NOT call sendToChat again!')
+  assert.equal(translationCalls, 2)
+  assert.equal(copiedTexts.length, 2)
+
+  const recopy = await worker.request('bilingual.copyText', {
+    sessionId: synthUnknownBotUuid,
+    text: 'truncated-wire-fallback'
+  })
+  assert.equal(recopy.copied, true)
+  assert.equal(copiedTexts[2], '[EN-BOT] 第二次修改后的虚构问题', 'copyText must copy lossless cached English!')
+  assert.equal(translationCalls, 2, 'copyText must NOT re-translate!')
+
+  // 3. Other non-`bot_request_type` errors MUST be preserved and rejected as errors!
+  await assert.rejects(
+    () =>
+      worker.request('bilingual.send', {
+        sessionId: 'paused-or-dead-sid',
+        sourceText: '测试非 Bot 错误保留'
+      }),
+    (err: unknown) => String(err).includes('No Orca agent session paused-or-dead-sid exists')
+  )
+
+  // 4. Before user pastes into native Bot input, background sync must NOT falsely back-translate old pre-handoff reply!
+  const prePasteSync = await worker.request('bilingual.syncSession', {
+    sessionId: synthUnknownBotUuid
+  })
+  assert.equal(prePasteSync.syncedCount, 0, 'Pre-handoff reply must not be treated as a new reply!')
+  assert.equal(prePasteSync.conversation, null)
+
+  // 5. User pastes into native Bot input -> Bot goes `working` -> finishes with English reply -> auto back-translated!
+  unknownBotState = 'working'
+  unknownBotUpdatedAt = 1795810050000
+  unknownBotEntries = [
+    ...unknownBotEntries,
+    { kind: 'message', role: 'user', text: '[EN-BOT] 第二次修改后的虚构问题' }
+  ]
+  await worker.emit('agent.status.changed', {
+    workspaceId: null,
+    paneKey: `structured-agent-session-${synthUnknownBotUuid}`,
+    state: 'working',
+    receivedAt: Date.now()
+  })
+
+  unknownBotState = 'waiting'
+  unknownBotUpdatedAt = 1795810090000
+  unknownBotEntries = [
+    ...unknownBotEntries,
+    { kind: 'message', role: 'assistant', text: 'Synthetic English answer from the Bot.' }
+  ]
+  await worker.emit('agent.status.changed', {
+    workspaceId: null,
+    paneKey: `structured-agent-session-${synthUnknownBotUuid}`,
+    state: 'waiting',
+    receivedAt: Date.now()
+  })
+
+  const postReplyState = await worker.request('bilingual.getState')
+  const syncedBotConv = postReplyState.conversations[synthUnknownBotUuid]
+  assert.ok(syncedBotConv, 'Bot reply after native paste must be automatically back-translated and stored!')
+  assert.equal(syncedBotConv.messages.length, 1)
+  assert.equal(syncedBotConv.messages[0].role, 'assistant')
+  assert.equal(
+    syncedBotConv.messages[0].sourceText,
+    '【中文回译】Synthetic English answer from the Bot.'
+  )
+
+  await worker.deactivate()
+})
+
+test('reproduces 32aabff2 concurrent send/status race, self-heals legacy pendingNewUserTurn/preSendTokens deadlocks, and idempotently backfills missed replies while skipping streaming tail', async () => {
+  const sidRace = 'synth-32aabff2-race'
+  const sidStuck = 'synth-32aabff2-stuck'
+
+  let raceState: 'working' | 'waiting' | 'done' = 'waiting'
+  let raceEntries: Array<{ kind: string; role: string; text: string }> = [
+    { kind: 'message', role: 'user', text: 'Initial synthetic prompt.' },
+    { kind: 'message', role: 'assistant', text: 'Initial synthetic answer.' }
+  ]
+
+  let stuckState: 'working' | 'waiting' | 'done' = 'waiting'
+  let stuckEntries: Array<{ kind: string; role: string; text: string }> = [
+    { kind: 'message', role: 'user', text: 'Turn 1 synthetic question.' },
+    { kind: 'message', role: 'assistant', text: 'Turn 1 synthetic reply.' },
+    { kind: 'message', role: 'user', text: 'Turn 2 synthetic question.' },
+    { kind: 'message', role: 'assistant', text: 'Turn 2 missed reply A.' },
+    { kind: 'message', role: 'user', text: 'Turn 3 synthetic question.' },
+    { kind: 'message', role: 'assistant', text: 'Turn 3 missed reply B.' }
+  ]
+
+  let readDelayRaceMs = 0
+  const backTranslateCounts: Record<string, number> = {}
+  const storageBacking: Record<string, unknown> = {
+    bilingualConversationsV1: {
+      [sidStuck]: {
+        sessionId: sidStuck,
+        environment: 'local',
+        title: 'Stuck Legacy Session',
+        agent: 'claude',
+        workspace: 'synth-ws',
+        kind: 'chat',
+        updatedAt: 1795820000000,
+        syncedAssistantCount: 1,
+        lastAssistantSignature: 'legacy-sig',
+        // Legacy v0.1.1 deadlock fields that previously froze auto-sync forever
+        syncCursor: {
+          windowTokens: [
+            `u:${createHash('sha1').update('Turn 1 synthetic question.').digest('hex').slice(0, 16)}`,
+            `a:${createHash('sha1').update('Turn 1 synthetic reply.').digest('hex').slice(0, 16)}`
+          ],
+          pendingNewUserTurn: true,
+          preSendTokens: [
+            `u:${createHash('sha1').update('Turn 1 synthetic question.').digest('hex').slice(0, 16)}`,
+            `a:${createHash('sha1').update('Turn 1 synthetic reply.').digest('hex').slice(0, 16)}`
+          ]
+        },
+        messages: [
+          {
+            id: 'u_stuck_1',
+            role: 'user',
+            sourceText: '第一轮虚构问题',
+            englishText: 'Turn 1 synthetic question.',
+            createdAt: 1795820000000
+          },
+          {
+            id: 'a_stuck_1',
+            role: 'assistant',
+            sourceText: '【中文回译】Turn 1 synthetic reply.',
+            englishText: 'Turn 1 synthetic reply.',
+            createdAt: 1795820001000
+          }
+        ]
+      }
+    }
+  }
+
+  const fakeCli: OrcaCliAdapter = {
+    async listSessions() {
+      return [
+        {
+          orcaSessionId: sidRace,
+          environment: 'local',
+          kind: 'chat',
+          agent: 'claude',
+          workspace: 'synth-ws',
+          workspaceId: 'wt-synth',
+          title: 'Race Session',
+          state: raceState,
+          unread: false,
+          updatedAt: Date.now()
+        },
+        {
+          orcaSessionId: sidStuck,
+          environment: 'local',
+          kind: 'chat',
+          agent: 'claude',
+          workspace: 'synth-ws',
+          workspaceId: 'wt-synth',
+          title: 'Stuck Legacy Session',
+          state: stuckState,
+          unread: false,
+          updatedAt: Date.now()
+        }
+      ]
+    },
+    async readSession(sessionId) {
+      if (sessionId === sidRace) {
+        if (readDelayRaceMs > 0) {
+          await new Promise((r) => setTimeout(r, readDelayRaceMs))
+        }
+        return {
+          orcaSessionId: sidRace,
+          environment: 'local',
+          kind: 'chat',
+          state: raceState,
+          entries: raceEntries.map((e) => ({ ...e }))
+        }
+      }
+      return {
+        orcaSessionId: sidStuck,
+        environment: 'local',
+        kind: 'chat',
+        state: stuckState,
+        entries: stuckEntries.map((e) => ({ ...e }))
+      }
+    },
+    async sendToChat(sessionId, message) {
+      if (sessionId === sidRace) {
+        raceState = 'working'
+        raceEntries = [...raceEntries, { kind: 'message', role: 'user', text: message }]
+      }
+      return { ok: true, orcaSessionId: sessionId }
+    },
+    async startNewSession() {
+      throw new Error('not used')
+    },
+    async getActiveWorktreeInfo() {
+      return { workspaceId: 'wt-synth', name: 'synth-ws', path: '/tmp/synth-ws' }
+    }
+  }
+
+  const fakePost: HttpPostJsonFn = async (_url, _headers, body) => {
+    const parsed = JSON.parse(body) as {
+      messages: Array<{ content: string }>
+      translation_options?: { target_lang?: string }
+    }
+    const text = parsed.messages[0]?.content ?? ''
+    if (parsed.translation_options?.target_lang === 'English') {
+      return {
+        status: 200,
+        text: JSON.stringify({ choices: [{ message: { content: `[EN] ${text}` } }] })
+      }
+    }
+    backTranslateCounts[text] = (backTranslateCounts[text] ?? 0) + 1
+    return {
+      status: 200,
+      text: JSON.stringify({ choices: [{ message: { content: `【中文回译】${text}` } }] })
+    }
+  }
+
+  const host = mockHost({
+    storage: storageBacking,
+    secrets: { dashscopeApiKey: 'test-key-32aabff2' }
+  })
+  const worker = await mountWorker(
+    {
+      default: (orca: OrcaWorkerApi) =>
+        createWorkerRuntime(orca, {
+          cli: fakeCli,
+          httpPostJson: fakePost,
+          pollIntervalMs: 5000,
+          draftCacheFilePath: null
+        })
+    },
+    { host }
+  )
+
+  // 1. Self-heal legacy stuck session: auto sync translates BOTH missed replies and strips legacy deadlock fields!
+  const healed = await worker.request('bilingual.syncSession', { sessionId: sidStuck })
+  assert.equal(healed.syncedCount, 2, 'Auto sync must self-heal stuck session and translate BOTH missed replies!')
+  assert.ok(
+    healed.conversation?.messages.some((m) => m.englishText === 'Turn 2 missed reply A.'),
+    'Must translate missed reply A (not just the last reply)!'
+  )
+  assert.ok(
+    healed.conversation?.messages.some((m) => m.englishText === 'Turn 3 missed reply B.'),
+    'Must translate missed reply B!'
+  )
+  assert.equal(healed.conversation?.syncCursor?.pendingNewUserTurn, undefined, 'Must strip legacy pendingNewUserTurn!')
+  assert.equal(healed.conversation?.syncCursor?.preSendTokens, undefined, 'Must strip legacy preSendTokens!')
+
+  // 2. Reproduce 32aabff2 concurrent sync/status race: while pass 1 is in flight (before reply arrives),
+  // reply arrives and `agent.status.changed` fires -> coalesced rerun MUST catch it instead of early-returning!
+  await worker.request('bilingual.send', {
+    sessionId: sidRace,
+    sourceText: '并发时序测试问题'
+  })
+  readDelayRaceMs = 30
+  const inFlightSync = worker.request('bilingual.syncSession', { sessionId: sidRace })
+  await new Promise((r) => setTimeout(r, 8))
+  // Reply completes while pass 1 is still awaiting `readSession`
+  readDelayRaceMs = 0
+  raceState = 'done'
+  raceEntries = [
+    ...raceEntries,
+    { kind: 'message', role: 'assistant', text: 'Concurrent race answer 1.' }
+  ]
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'wt-synth',
+    paneKey: `structured-agent-session-${sidRace}`,
+    state: 'done',
+    receivedAt: Date.now()
+  })
+  await inFlightSync
+
+  const raceSnap = await worker.request('bilingual.getState')
+  assert.ok(
+    raceSnap.conversations[sidRace]?.messages.some((m) => m.englishText === 'Concurrent race answer 1.'),
+    'Coalesced follow-up sync must catch reply that arrived during an in-flight sync pass!'
+  )
+
+  // 3. Explicit backfill (`mode: 'backfill'`): idempotent, catches missed completed replies, and skips streaming tail!
+  stuckState = 'working'
+  stuckEntries = [
+    ...stuckEntries,
+    { kind: 'message', role: 'user', text: 'Turn 4 synthetic question.' },
+    { kind: 'message', role: 'assistant', text: 'Turn 4 completed reply.' },
+    { kind: 'message', role: 'user', text: 'Turn 5 synthetic question.' },
+    { kind: 'message', role: 'assistant', text: 'Turn 5 partial streaming reply...' }
+  ]
+  const backfill1 = await worker.request('bilingual.syncSession', {
+    sessionId: sidStuck,
+    mode: 'backfill'
+  })
+  assert.equal(backfill1.syncedCount, 1, 'Backfill must translate completed Turn 4 reply and skip streaming Turn 5 tail!')
+  assert.equal(backfill1.skippedStreamingTail, true, 'Must report skippedStreamingTail when trailing assistant reply is streaming!')
+  assert.equal(backTranslateCounts['Turn 4 completed reply.'], 1)
+  assert.equal(backTranslateCounts['Turn 5 partial streaming reply...'], undefined)
+
+  // Running backfill again while still streaming must be idempotent (0 new translations)
+  const backfill2 = await worker.request('bilingual.syncSession', {
+    sessionId: sidStuck,
+    mode: 'backfill'
+  })
+  assert.equal(backfill2.syncedCount, 0, 'Repeated backfill must be idempotent!')
+  assert.equal(backTranslateCounts['Turn 4 completed reply.'], 1)
+
+  // Once streaming finishes, backfill translates Turn 5 exactly once
+  stuckState = 'done'
+  const backfill3 = await worker.request('bilingual.syncSession', {
+    sessionId: sidStuck,
+    mode: 'backfill'
+  })
+  assert.equal(backfill3.syncedCount, 1)
+  assert.equal(backfill3.skippedStreamingTail, undefined)
+  assert.equal(backTranslateCounts['Turn 5 partial streaming reply...'], 1)
+
+  await worker.deactivate()
+})
+
+test('persists drafts to temporary cache file via bilingual.saveDrafts and hydrates them on restart', async () => {
+  const draftFile = path.join(
+    os.tmpdir(),
+    `orca-bilingual-draft-test-${Date.now()}-${Math.random().toString(16).slice(2)}.json`
+  )
+  const storageBacking: Record<string, unknown> = {
+    'bilingual.config.v1': {
+      sourceLanguage: 'zh',
+      apiKey: 'test-key-draft',
+      autoSend: true
+    }
+  }
+  const fakeCli: OrcaCliAdapter = {
+    async listSessions() {
+      return []
+    },
+    async readSession() {
+      return { orcaSessionId: 's1', environment: 'local', kind: 'chat', state: 'waiting', entries: [] }
+    },
+    async sendToSession() {
+      return { ok: true, orcaSessionId: 's1' }
+    },
+    async startNewSession() {
+      return { ok: true, orcaSessionId: 's1' }
+    },
+    async getActiveWorktreeInfo() {
+      return null
+    }
+  }
+
+  try {
+    const worker1 = await mountWorker(
+      {
+        default: (orca: OrcaWorkerApi) =>
+          createWorkerRuntime(orca, {
+            cli: fakeCli,
+            pollIntervalMs: 60_000,
+            draftCacheFilePath: draftFile
+          })
+      },
+      { host: mockHost({ storage: storageBacking }) }
+    )
+
+    const saveRes = await worker1.request('bilingual.saveDrafts', {
+      updates: {
+        'sess-draft-a': '草稿 A 内容',
+        'sess-draft-b': '草稿 B 内容'
+      }
+    })
+    assert.equal(saveRes.ok, true)
+    assert.equal(saveRes.savedCount, 2)
+    assert.ok(fs.existsSync(draftFile), 'Temporary draft cache file must be written on disk!')
+
+    // Clear one draft and verify update
+    await worker1.request('bilingual.saveDrafts', {
+      updates: { 'sess-draft-b': '' }
+    })
+    await worker1.deactivate()
+
+    // Restart worker and verify hydration via `bilingual.getState`
+    const worker2 = await mountWorker(
+      {
+        default: (orca: OrcaWorkerApi) =>
+          createWorkerRuntime(orca, {
+            cli: fakeCli,
+            pollIntervalMs: 60_000,
+            draftCacheFilePath: draftFile
+          })
+      },
+      { host: mockHost({ storage: storageBacking }) }
+    )
+    const snap = await worker2.request('bilingual.getState')
+    assert.deepEqual(snap.drafts, { 'sess-draft-a': '草稿 A 内容' })
+    await worker2.deactivate()
+  } finally {
+    try {
+      fs.unlinkSync(draftFile)
+    } catch {
+      // ignore cleanup
+    }
+  }
+})
+
+
+
+test('translates a settled final reply while background tasks keep the session `working`, and replaces it in place if the agent extends it', async () => {
+  const sid = 'synth-background-tasks'
+  let state: 'working' | 'done' = 'working'
+  let entries: Array<{ kind: string; role?: string; text?: string; name?: string; state?: string }> = [
+    { kind: 'message', role: 'user', text: 'Start a long build in the background.' },
+    { kind: 'tool', name: 'Bash', state: 'completed' },
+    { kind: 'message', role: 'assistant', text: 'Build started in the background.' }
+  ]
+  const backTranslateCounts: Record<string, number> = {}
+
+  const fakeCli = makeFakeCli({
+    async listSessions() {
+      return [
+        {
+          orcaSessionId: sid,
+          environment: 'local',
+          kind: 'chat',
+          agent: 'claude',
+          workspace: 'synth-ws',
+          workspaceId: 'wt-synth',
+          title: 'Background Session',
+          state,
+          unread: false,
+          updatedAt: Date.now()
+        }
+      ]
+    },
+    async readSession(sessionId) {
+      return {
+        orcaSessionId: sessionId,
+        kind: 'chat',
+        agent: 'claude',
+        state,
+        entries: entries.map((e) => ({ ...e }))
+      }
+    }
+  })
+
+  const fakePost: HttpPostJsonFn = async (_url, _headers, body) => {
+    const parsed = JSON.parse(body) as { messages: Array<{ content: string }> }
+    const text = parsed.messages[0]?.content ?? ''
+    backTranslateCounts[text] = (backTranslateCounts[text] ?? 0) + 1
+    return {
+      status: 200,
+      text: JSON.stringify({ choices: [{ message: { content: `【中文回译】${text}` } }] })
+    }
+  }
+
+  const host = mockHost({ secrets: { dashscopeApiKey: 'test-key-bg' } })
+  const worker = await mountWorker(
+    {
+      default: (orca: OrcaWorkerApi) =>
+        createWorkerRuntime(orca, {
+          cli: fakeCli,
+          httpPostJson: fakePost,
+          pollIntervalMs: 60_000,
+          tailSettleMs: 40,
+          draftCacheFilePath: null
+        })
+    },
+    { host }
+  )
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const assistants = (conv: ConversationRecord | null | undefined) =>
+    (conv?.messages ?? []).filter((m) => m.role === 'assistant')
+
+  // 1. First sighting under `working`: may still be streaming, so it is held back.
+  const first = await worker.request('bilingual.syncSession', { sessionId: sid })
+  assert.equal(first.syncedCount, 0)
+  assert.equal(first.skippedStreamingTail, true)
+
+  // 2. Unchanged after the settle window while background tasks still run: translate it now.
+  await wait(60)
+  const settled = await worker.request('bilingual.syncSession', { sessionId: sid })
+  assert.equal(settled.syncedCount, 1, 'Settled final reply must not wait for background tasks to finish!')
+  assert.equal(settled.skippedStreamingTail, undefined)
+  assert.equal(settled.sessionState, 'working')
+  assert.equal(backTranslateCounts['Build started in the background.'], 1)
+
+  // 3. Repeated polls while still `working` stay idempotent.
+  await wait(60)
+  const again = await worker.request('bilingual.syncSession', { sessionId: sid })
+  assert.equal(again.syncedCount, 0)
+  assert.equal(backTranslateCounts['Build started in the background.'], 1)
+
+  // 4. A tail that keeps changing (genuine streaming) never settles.
+  entries[entries.length - 1] = { kind: 'message', role: 'assistant', text: 'Build started in the background. Watching' }
+  await worker.request('bilingual.syncSession', { sessionId: sid })
+  await wait(60)
+  entries[entries.length - 1] = {
+    kind: 'message',
+    role: 'assistant',
+    text: 'Build started in the background. Watching the logs now.'
+  }
+  const streaming = await worker.request('bilingual.syncSession', { sessionId: sid })
+  assert.equal(streaming.syncedCount, 0, 'A changing tail must not be translated early!')
+  assert.equal(backTranslateCounts['Build started in the background. Watching'], undefined)
+
+  // 5. Once the extended tail settles, it replaces the earlier translation instead of duplicating it.
+  await wait(60)
+  const extended = await worker.request('bilingual.syncSession', { sessionId: sid })
+  assert.equal(extended.syncedCount, 1)
+  const extendedAssistants = assistants(extended.conversation)
+  assert.equal(extendedAssistants.length, 1, 'Extended tail must replace the early translation in place!')
+  assert.equal(extendedAssistants[0].englishText, 'Build started in the background. Watching the logs now.')
+
+  // 6. Background task completes and the agent posts a follow-up: translated as a new reply.
+  state = 'done'
+  entries = [...entries, { kind: 'message', role: 'assistant', text: 'The background build finished successfully.' }]
+  const finished = await worker.request('bilingual.syncSession', { sessionId: sid })
+  assert.equal(finished.syncedCount, 1)
+  const finalAssistants = assistants(finished.conversation)
+  assert.deepEqual(
+    finalAssistants.map((m) => m.englishText),
+    [
+      'Build started in the background. Watching the logs now.',
+      'The background build finished successfully.'
+    ]
+  )
+
+  await worker.deactivate()
+})

@@ -49,14 +49,54 @@ export type SessionSummary = {
   updatedAt: number
   /** True when this session belongs to the workspace currently focused in Orca's window. */
   isFocusedWorkspace: boolean
+  /** True when this session belongs to an Orca Bot (Home Chat, secondary Bot chat, or remounted Bot folder). */
+  isBot?: boolean
+  /** Display name of the owning Bot when `isBot` is true. */
+  botName?: string
 }
+
+export type BotHandoffPayload = {
+  sessionId: string
+  botName?: string
+  /** Original source-language input (kept in session draft, never sent directly to the model). */
+  sourceText: string
+  /** Pure English translation ready to paste into Orca's native Bot chat input box. */
+  englishText: string
+  /** True when `englishText` on wire is a safe preview prefix while the worker holds full lossless text for copying. */
+  englishTruncated?: boolean
+  /** True when the worker automatically copied the full `englishText` into the system clipboard. */
+  copied: boolean
+  /** Non-fatal detail if automatic system clipboard copy was unavailable. */
+  copyError?: string
+  /** How the Bot target was identified: proactive workspace/metadata detection vs host `bot_request_type` refusal. */
+  reason: 'proactive_bot_session' | 'host_bot_request_type'
+  createdAt: number
+}
+
+export type BilingualSendResult =
+  | {
+      mode?: 'sent'
+      sessionId: string
+      message: BilingualMessage
+      conversation: ConversationRecord
+      sessions: SessionSummary[]
+      botHandoff?: undefined
+    }
+  | {
+      mode: 'bot_handoff'
+      sessionId: string
+      message?: undefined
+      conversation: ConversationRecord | null
+      sessions: SessionSummary[]
+      botHandoff: BotHandoffPayload
+    }
 
 export type SyncCursor = {
   /** Bounded sliding window of processed message tokens (`u:<sha1>` / `a:<sha1>`). */
   windowTokens: string[]
-  /** True after `bilingual.send` until the new user turn or shifted window appears in `agent read`. */
+  /** @deprecated Legacy v0.1.1 field ignored and self-healed on read; never written. */
   pendingNewUserTurn?: boolean
-  /** Snapshot of `windowTokens` right before `bilingual.send` to suppress stale pre-send tail. */
+  /** @deprecated Legacy v0.1.1 field ignored and self-healed on read; never written. */
   preSendTokens?: string[]
 }
 
@@ -123,6 +163,8 @@ export type FullStateSnapshot = {
   sessions: SessionSummary[]
   conversations: Record<string, ConversationRecord>
   conversationSummaries?: ConversationSummary[]
+  /** Cached per-session unsent input drafts loaded from the worker's temporary draft cache file. */
+  drafts?: Record<string, string>
   activeSessionIds: string[]
   focusedWorkspaceKey: string | null
   focusedWorkspaceName: string | null
@@ -171,10 +213,11 @@ declare module 'orca' {
         focusedWorkspaceKey: string | null
         focusedWorkspaceName: string | null
         focusedSessionId: string | null
+        autoSwitchSessionId?: string | null
         syncedNewReplies: number
       }
     }
-    /** Translates source text to pure English and sends it to an existing or new Native Chat. */
+    /** Translates source text to pure English and sends to a Native Agent Chat, or prepares a lossless Bot native-input handoff. */
     'bilingual.send': {
       input: {
         sessionId: string // 'new' or an existing orcaSessionId
@@ -182,19 +225,43 @@ declare module 'orca' {
         agent?: string
         sourceText: string
       }
+      output: BilingualSendResult
+    }
+    /** Copies already-translated pure English text to the OS clipboard without re-translating. */
+    'bilingual.copyText': {
+      input: {
+        sessionId?: string
+        text: string
+      }
       output: {
-        sessionId: string
-        message: BilingualMessage
-        conversation: ConversationRecord
-        sessions: SessionSummary[]
+        copied: boolean
+        error?: string
       }
     }
-    /** Immediately checks `orca agent read` for new English replies and translates them back. */
+    /** Persists dirty per-session input drafts to the worker's temporary draft cache file (off the keystroke path). */
+    'bilingual.saveDrafts': {
+      input: {
+        /** Map of `sessionId -> draftText` (`""` removes that session's cached draft). */
+        updates: Record<string, string>
+      }
+      output: {
+        ok: true
+        savedCount: number
+      }
+    }
+    /** Immediately checks `orca agent read` for new or missed English replies and translates them back. */
     'bilingual.syncSession': {
-      input: { sessionId: string; environment?: string }
+      input: {
+        sessionId: string
+        environment?: string
+        /** `'auto'` (default) syncs incremental/self-healed replies; `'backfill'` compares `--limit 100` against stored history and backfills all untranslated completed assistant replies. */
+        mode?: 'auto' | 'backfill'
+      }
       output: {
         syncedCount: number
         sessionState: string
+        /** True when the trailing assistant entry in `agent read` was skipped because it is still streaming. */
+        skippedStreamingTail?: boolean
         conversation: ConversationRecord | null
       }
     }
