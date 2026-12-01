@@ -4,6 +4,7 @@ import { defineCheck } from 'orca/testing'
 
 const offlineHostResults = {
   'workspace.readContext': null,
+  'workspace.list': { workspaces: [], truncated: false },
   'agents.list': { agents: [] },
   'secrets.protection': { status: 'os-keyring' },
   'statusBar.update': { ok: true }

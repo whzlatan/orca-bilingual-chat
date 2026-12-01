@@ -2,7 +2,7 @@
 // session switch, paged loading of oversized histories, polling timeout feedback, and secret clear UI.
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
-import type { ConversationRecord, FullStateSnapshot } from './protocol'
+import { stripUndefined, type ConversationRecord, type FullStateSnapshot } from './protocol'
 
 test('auto-follows focused tab, sends native input, and switches tabs without refusals', async () => {
   const conversations: Record<string, ConversationRecord> = {}
@@ -916,3 +916,394 @@ test('auto-hydrates wire-truncated messages, loads >600k-char messages on demand
   assert.deepEqual(viewDrafts.refusals, [])
   await viewDrafts.unmount()
 })
+
+test('handles Bot session handoff with English preview, one-click copy, draft preservation, multiple attempts, no fake history, and reply back-translation', async () => {
+  const sendCalls: { sessionId: string; sourceText: string }[] = []
+  const copyCalls: { sessionId?: string; text: string }[] = []
+  let simulateClipboardFailure = false
+
+  const sessions = [
+    {
+      orcaSessionId: 'bot-home-sess',
+      environment: 'local',
+      kind: 'chat' as const,
+      agent: 'claude',
+      state: 'waiting',
+      workspace: 'synth-helper-bot',
+      worktreeId: 'folder:bot_ws_1',
+      title: 'Home Chat',
+      updatedAt: 1795768000000,
+      isFocusedWorkspace: true,
+      isBot: true,
+      botName: 'synth-helper-bot'
+    },
+    {
+      orcaSessionId: 'normal-dev-sess',
+      environment: 'local',
+      kind: 'chat' as const,
+      agent: 'codex',
+      state: 'waiting',
+      workspace: 'my-repo',
+      worktreeId: 'git:my-repo',
+      title: 'Feature implementation',
+      updatedAt: 1795767900000,
+      isFocusedWorkspace: false
+    }
+  ]
+
+  const host = mockHost({
+    requests: {
+      'bilingual.getState': () => ({
+        sessions,
+        conversations: {},
+        conversationSummaries: [],
+        activeSessionIds: [],
+        focusedWorkspaceKey: 'folder:bot_ws_1',
+        focusedWorkspaceName: 'synth-helper-bot',
+        focusedSessionId: 'bot-home-sess',
+        config: {
+          baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'qwen-mt-flash',
+          sourceLang: 'Chinese',
+          defaultAgent: 'claude',
+          csvKeyPath: '',
+          translateOrchestrationHook: true,
+          hasApiKey: true,
+          maskedApiKey: 'sk-bot-ui...8888',
+          keySource: 'keyring'
+        }
+      }),
+      'bilingual.syncSession': () => ({
+        syncedCount: 0,
+        sessionState: 'waiting',
+        conversation: null
+      }),
+      'bilingual.copyText': (input) => {
+        copyCalls.push(input)
+        return simulateClipboardFailure
+          ? { copied: false, error: '模拟剪贴板占用' }
+          : { copied: true }
+      },
+      'bilingual.send': (input) => {
+        sendCalls.push({ sessionId: input.sessionId, sourceText: input.sourceText })
+        if (input.sessionId === 'bot-home-sess') {
+          const englishText = `[EN] ${input.sourceText}`
+          return stripUndefined({
+            mode: 'bot_handoff' as const,
+            sessionId: input.sessionId,
+            conversation: null,
+            sessions,
+            botHandoff: {
+              sessionId: input.sessionId,
+              botName: 'synth-helper-bot',
+              sourceText: input.sourceText,
+              englishText,
+              copied: !simulateClipboardFailure,
+              copyError: simulateClipboardFailure ? '模拟剪贴板不可用' : undefined,
+              reason: 'proactive_bot_session' as const,
+              createdAt: 1795768050000
+            }
+          })
+        }
+        const msg = {
+          id: 'usr_norm_1',
+          role: 'user' as const,
+          sourceText: input.sourceText,
+          englishText: `[EN-SENT] ${input.sourceText}`,
+          createdAt: 1795768060000
+        }
+        return {
+          mode: 'sent' as const,
+          sessionId: input.sessionId,
+          message: msg,
+          conversation: {
+            sessionId: input.sessionId,
+            environment: 'local',
+            title: 'Feature implementation',
+            agent: 'codex',
+            workspace: 'my-repo',
+            kind: 'chat',
+            updatedAt: 1795768060000,
+            syncedAssistantCount: 0,
+            lastAssistantSignature: '',
+            messages: [msg]
+          },
+          sessions
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.settled()
+
+  // 1. Bot session shows explicit Bot empty-state guidance and handoff button label
+  assert.ok(view.find({ text: /Bot 会话：译后粘贴交接/ }))
+  await view.type({ label: '输入内容' }, '请汇总虚构项目的构建状态')
+  await view.press({ text: '译为英文并复制（交接原生输入框）' })
+  await view.settled()
+
+  assert.equal(sendCalls.length, 1)
+  assert.equal(
+    view.valueOf({ label: '输入内容' }),
+    '请汇总虚构项目的构建状态',
+    'Bot handoff MUST preserve the user draft in the input box!'
+  )
+  assert.ok(view.find({ text: 'Bot 译文交接' }))
+  assert.ok(view.find({ text: '已复制到剪贴板' }))
+  assert.equal(
+    view.valueOf({ label: '纯英文译文（可直接全选复制或点击下方按钮一键复制）' }),
+    '[EN] 请汇总虚构项目的构建状态'
+  )
+
+  // 2. One-click copy re-copies without triggering a new translation/send call
+  await view.press({ text: '一键复制纯英文译文' })
+  await view.settled()
+  assert.equal(sendCalls.length, 1, 'Copy button must NOT re-invoke bilingual.send!')
+  assert.equal(copyCalls.length, 1)
+  assert.equal(copyCalls[0].text, '[EN] 请汇总虚构项目的构建状态')
+
+  // 3. Multiple attempts: editing draft and translating again updates the handoff card & handles clipboard fallback gracefully
+  simulateClipboardFailure = true
+  await view.type({ label: '输入内容' }, '请汇总虚构项目的构建状态并列出警告', { replace: true })
+  await view.press({ text: '译为英文并复制（交接原生输入框）' })
+  await view.settled()
+  assert.equal(sendCalls.length, 2)
+  assert.equal(view.valueOf({ label: '输入内容' }), '请汇总虚构项目的构建状态并列出警告')
+  assert.ok(view.find({ text: '待复制' }))
+  assert.equal(
+    view.valueOf({ label: '纯英文译文（可直接全选复制或点击下方按钮一键复制）' }),
+    '[EN] 请汇总虚构项目的构建状态并列出警告'
+  )
+
+  // 4. Must NOT fabricate sent history before Bot actually replies
+  await view.select({ label: '双语助手视图切换' }, 'history')
+  await view.settled()
+  assert.ok(view.find({ text: /暂无历史对话/ }), 'Unsent Bot handoff must NOT create fake history!')
+  await view.select({ label: '双语助手视图切换' }, 'chat')
+  await view.settled()
+
+  // 5. Normal Agent session still sends directly and clears its own draft while keeping Bot session isolated
+  await view.select({ label: '全部会话切换' }, 'normal-dev-sess')
+  await view.settled()
+  assert.equal(view.find({ text: 'Bot 译文交接' }), null)
+  await view.type({ label: '输入内容' }, '在普通编码会话直接发送')
+  await view.press({ text: '翻译并发送' })
+  await view.settled()
+  assert.equal(view.valueOf({ label: '输入内容' }), '', 'Normal Agent send clears its draft as usual')
+  assert.ok(view.find({ text: /在普通编码会话直接发送/ }))
+
+  // 6. Switching back to Bot session preserves its draft + handoff card, and displays back-translated Bot reply when received!
+  await view.select({ label: '全部会话切换' }, 'bot-home-sess')
+  await view.settled()
+  assert.equal(view.valueOf({ label: '输入内容' }), '请汇总虚构项目的构建状态并列出警告')
+  assert.ok(view.find({ text: 'Bot 译文交接' }))
+
+  await view.post('bilingual.stateUpdated', {
+    updatedConversation: {
+      sessionId: 'bot-home-sess',
+      environment: 'local',
+      title: 'Home Chat',
+      agent: 'claude',
+      workspace: 'synth-helper-bot',
+      kind: 'chat',
+      updatedAt: 1795768100000,
+      syncedAssistantCount: 1,
+      lastAssistantSignature: 'sig_bot_1',
+      messages: [
+        {
+          id: 'asst_bot_1',
+          role: 'assistant',
+          sourceText: '【中文回译】虚构项目构建全部通过，共有 0 个警告。',
+          englishText: 'Synthetic build passed with 0 warnings.',
+          createdAt: 1795768100000
+        }
+      ]
+    }
+  })
+  await view.settled()
+  assert.ok(view.find({ text: /【中文回译】虚构项目构建全部通过/ }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('backfill button compares latest 100 entries with progress/result states, caches drafts off keystroke path, and retries rate_limited syncs using retryAfterMs', async () => {
+  const sidA = 'sess-backfill-a'
+  const sidB = 'sess-backfill-b'
+  const saveDraftCalls: Array<Record<string, string>> = []
+  let backfillAttempt = 0
+  let rateLimitedOnceForB = true
+  let syncBAttempts = 0
+
+  const sessions = [
+    {
+      orcaSessionId: sidA,
+      environment: 'local',
+      kind: 'chat' as const,
+      agent: 'claude',
+      workspace: 'repo-a',
+      workspaceId: 'wt-a',
+      title: 'Session A',
+      state: 'waiting',
+      unread: false,
+      updatedAt: 1795830000000,
+      isFocusedWorkspace: true
+    },
+    {
+      orcaSessionId: sidB,
+      environment: 'local',
+      kind: 'chat' as const,
+      agent: 'claude',
+      workspace: 'repo-b',
+      workspaceId: 'wt-b',
+      title: 'Session B',
+      state: 'waiting',
+      unread: false,
+      updatedAt: 1795830001000,
+      isFocusedWorkspace: false
+    }
+  ]
+
+  const convs: Record<string, ConversationRecord> = {
+    [sidA]: {
+      sessionId: sidA,
+      environment: 'local',
+      title: 'Session A',
+      agent: 'claude',
+      workspace: 'repo-a',
+      kind: 'chat',
+      updatedAt: 1795830000000,
+      syncedAssistantCount: 0,
+      messages: []
+    },
+    [sidB]: {
+      sessionId: sidB,
+      environment: 'local',
+      title: 'Session B',
+      agent: 'claude',
+      workspace: 'repo-b',
+      kind: 'chat',
+      updatedAt: 1795830001000,
+      syncedAssistantCount: 0,
+      messages: []
+    }
+  }
+
+  const host = mockHost({
+    requests: {
+      'bilingual.getState': async () => ({
+        config: { sourceLanguage: 'zh', hasApiKey: true, autoSend: true, apiKeyMasked: 'sk-****1234' },
+        sessions,
+        conversations: convs,
+        drafts: { [sidA]: '已缓存的初始草稿' },
+        activeSessionIds: [],
+        focusedWorkspaceKey: 'wt-a',
+        focusedWorkspaceName: 'repo-a',
+        focusedSessionId: sidA
+      }),
+      'bilingual.saveDrafts': async (input: { updates: Record<string, string> }) => {
+        saveDraftCalls.push({ ...input.updates })
+        return { ok: true as const, savedCount: Object.keys(input.updates).length }
+      },
+      'bilingual.syncSession': async (input: { sessionId: string; mode?: 'auto' | 'backfill' }) => {
+        if (input.sessionId === sidB && input.mode !== 'backfill') {
+          syncBAttempts += 1
+          if (rateLimitedOnceForB) {
+            rateLimitedOnceForB = false
+            const err = new Error('Too many requests') as Error & {
+              code?: string
+              retryAfterMs?: number
+            }
+            err.code = 'rate_limited'
+            err.retryAfterMs = 20
+            throw err
+          }
+          return { syncedCount: 0, sessionState: 'waiting', conversation: convs[sidB] }
+        }
+
+        if (input.mode === 'backfill' && input.sessionId === sidA) {
+          backfillAttempt += 1
+          if (backfillAttempt === 1) {
+            const updated: ConversationRecord = {
+              ...convs[sidA],
+              syncedAssistantCount: 2,
+              messages: [
+                {
+                  id: 'a_bf_1',
+                  role: 'assistant',
+                  sourceText: '【中文回译】Missed reply 1',
+                  englishText: 'Missed reply 1',
+                  createdAt: 1795830002000
+                },
+                {
+                  id: 'a_bf_2',
+                  role: 'assistant',
+                  sourceText: '【中文回译】Missed reply 2',
+                  englishText: 'Missed reply 2',
+                  createdAt: 1795830003000
+                }
+              ]
+            }
+            convs[sidA] = updated
+            return { syncedCount: 2, sessionState: 'waiting', conversation: updated }
+          }
+          if (backfillAttempt === 2) {
+            return { syncedCount: 0, sessionState: 'waiting', conversation: convs[sidA] }
+          }
+          return {
+            syncedCount: 0,
+            sessionState: 'working',
+            skippedStreamingTail: true,
+            conversation: convs[sidA]
+          }
+        }
+
+        return { syncedCount: 0, sessionState: 'waiting', conversation: convs[input.sessionId] ?? null }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.settled()
+
+  // 1. Hydrated draft from worker's temporary draft cache file is shown immediately
+  assert.equal(view.valueOf({ label: '输入内容' }), '已缓存的初始草稿')
+
+  // 2. Typing multiple times does NOT immediately spam `bilingual.saveDrafts` on every keystroke
+  await view.type({ label: '输入内容' }, '第一段')
+  await view.type({ label: '输入内容' }, '第一段+第二段')
+  assert.equal(saveDraftCalls.length, 0, 'Keystrokes must stay in memory without immediate IPC spam!')
+
+  // 3. Clicking "对比补译" backfills 2 replies, then reports none needed, then reports streaming tail skipped
+  await view.press({ text: '对比补译' })
+  await view.settled()
+  assert.ok(view.find({ text: /对比补译完成：已补译 2 条未翻译回复/ }))
+  assert.ok(view.find({ text: /【中文回译】Missed reply 1/ }))
+  assert.ok(view.find({ text: /【中文回译】Missed reply 2/ }))
+
+  await view.press({ text: '对比补译' })
+  await view.settled()
+  assert.ok(view.find({ text: /没有需要补译的回复/ }))
+
+  await view.press({ text: '对比补译' })
+  await view.settled()
+  assert.ok(view.find({ text: /末尾仍在流式输出的回复已跳过/ }))
+
+  // 4. Switching to Session B flushes dirty draft for Session A once AND retries `rate_limited` sync honoring `retryAfterMs`!
+  await view.select({ label: '全部会话切换' }, sidB)
+  await new Promise((r) => setTimeout(r, 60))
+  await view.settled()
+
+  assert.equal(saveDraftCalls.length, 1, 'Session switch must flush coalesced draft batch once!')
+  assert.equal(saveDraftCalls[0][sidA], '已缓存的初始草稿第一段第一段+第二段')
+  assert.equal(syncBAttempts, 2, 'Switch-triggered sync must retry after rate_limited using retryAfterMs!')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
