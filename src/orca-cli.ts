@@ -291,6 +291,13 @@ export function isOfflineCheckProcess(
 ): boolean {
   if (env.ORCA_BILINGUAL_OFFLINE === '1') return true
   if (env.ORCA_BILINGUAL_OFFLINE === '0') return false
+  // `orca plugin check` runs the worker inside `Orca.exe` (argv carries no "plugin check"): it sets
+  // ORCA_PLUGIN_CHECK_PANELS and loads Orca's test register. Without this, a check run would read live
+  // sessions through the real CLI and write into the real plugin data folder.
+  if (env.ORCA_PLUGIN_CHECK_PANELS !== undefined) return true
+  if (execArgv.some((arg) => arg.replace(/\\/g, '/').toLowerCase().includes('orca-test-register'))) {
+    return true
+  }
   if (execArgv.some((arg) => arg === '--test' || arg.startsWith('--test-'))) return true
 
   const normalizedArgs = argv.map((a) => a.replace(/\\/g, '/').toLowerCase())

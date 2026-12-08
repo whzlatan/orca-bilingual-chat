@@ -1,8 +1,9 @@
 // Worker entry (`main` in orca-plugin.json).
 // Guarantees zero source-language leakage to the LLM (including fail-closed `agent.prompt.before`),
-// serializes conversation storage mutations with delete-epoch fencing, tracks multi-turn & sliding-window
-// assistant replies without dropping identical short replies, bounds polling retries with panel feedback,
-// and windows/shards large histories so `panels.post` (256 KiB) and `plugin.request` (1 MiB) never overflow.
+// owns every conversation in memory (`./store`: one file per session, debounced atomic writes, no global
+// lock and no whole-store reload per request), tracks multi-turn & sliding-window assistant replies without
+// dropping identical short replies, bounds polling retries with panel feedback, keeps event handlers
+// non-blocking, and windows large histories so `panels.post` (256 KiB) and `plugin.request` (1 MiB) never overflow.
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -40,10 +41,10 @@ import {
   type OrcaCliAdapter,
   type ReadChatEntry
 } from './orca-cli'
+import { createConversationStore, type LegacyImportResult } from './store'
 
+/** Legacy (v0.1.x) history location in `orca.storage`; read once by the migration, never written. */
 const STORAGE_CONVERSATIONS_KEY = 'bilingualConversationsV1'
-const STORAGE_OVERFLOW_PREFIX = 'bilingualConvOverflowV1:'
-const STORAGE_INDEX_SHARD_PREFIX = 'bilingualConvIndexShardV2:'
 const SECRET_API_KEY = 'dashscopeApiKey'
 const STATUS_BAR_ID = 'bilingual-status'
 
@@ -61,17 +62,32 @@ const POST_IDLE_GRACE_POLLS = 2
  */
 const STREAMING_TAIL_SETTLE_MS = 6000
 
-// Strict IPC & storage byte budgets (Orca caps `storage.set` & `panels.post` at 262,144 B and `plugin.request` at 1,048,576 B)
-const HOST_STORAGE_VALUE_HARD_LIMIT = 262_144
+// Strict IPC byte budgets (Orca caps `panels.post` at 262,144 B and `plugin.request` at 1,048,576 B)
 export const MAX_PANEL_POST_BYTES = 210 * 1024
 const MAX_UPDATED_CONV_POST_BYTES = 96 * 1024
 export const MAX_PANEL_REQUEST_BYTES = 750 * 1024
 const MAX_CONV_PAGE_BYTES = 450 * 1024
 const MAX_MESSAGE_CHUNK_BYTES = 560 * 1024
-const MAX_STORAGE_SINGLE_VALUE_BYTES = 204 * 1024
-const MAX_STORAGE_PART_TEXT_BYTES = 176 * 1024
-const MAX_STORAGE_INLINE_CONV_BYTES = 36 * 1024
-const MAX_STORAGE_ROOT_INLINE_BUDGET_BYTES = 160 * 1024
+/** Host calls on the focus path must never hang a sync or the focus loop. */
+const HOST_CALL_TIMEOUT_MS = 5000
+/** Background work slower than this is logged so stalls show up in `orca plugin logs`. */
+const SLOW_OPERATION_LOG_MS = 8000
+/** How long an event handler waits for the work it started before returning (the work continues). */
+const EVENT_HANDLER_BUDGET_MS = 3000
+
+/** Waits for `promise` at most `budgetMs`; the promise keeps running and its rejection is swallowed here. */
+async function settleWithin(promise: Promise<unknown>, budgetMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, budgetMs)
+    timer.unref?.()
+  })
+  try {
+    await Promise.race([promise.then(() => undefined, () => undefined), deadline])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
 
 export type WorkerDeps = {
   cli?: OrcaCliAdapter
@@ -87,6 +103,13 @@ export type WorkerDeps = {
   maxPollRetries?: number
   hookTimeoutMs?: number
   modulePath?: string
+  /**
+   * Folder that holds the per-session history files (`conversations-v2/`). `null` keeps history in memory
+   * only; defaults to the plugin's `plugins-data/<pluginKey>` folder outside tests and offline checks.
+   */
+  dataDir?: string | null
+  /** How long an event handler waits for the work it started (default 3000 ms; the work continues). */
+  eventHandlerBudgetMs?: number
 }
 
 let activeCleanup: (() => void) | null = null
@@ -414,6 +437,7 @@ export function sliceConversationWindow(
   })
 }
 
+// Legacy v0.1.x `orca.storage` layout, kept only so the one-time migration can read it.
 type StoredMessagePart = {
   __partOf: string
   partIndex: number
@@ -423,8 +447,6 @@ type StoredMessagePart = {
   sourcePart: string
   englishPart: string
 }
-
-type StoredPageEntry = BilingualMessage | StoredMessagePart
 
 type ShardedConversationsIndexV2 = {
   __shardedIndexV2: true
@@ -439,82 +461,6 @@ function isStoredMessagePart(item: unknown): item is StoredMessagePart {
       '__partOf' in item &&
       typeof (item as StoredMessagePart).__partOf === 'string'
   )
-}
-
-function splitStringForStorage(text: string, maxJsonBytes: number): string[] {
-  if (!text) return []
-  const slices: string[] = []
-  let offset = 0
-  while (offset < text.length) {
-    const { slice, nextOffset } = takeMaxJsonUtf8Prefix(text, offset, maxJsonBytes)
-    slices.push(slice)
-    offset = nextOffset > offset ? nextOffset : offset + 1
-  }
-  return slices
-}
-
-function expandMessageToStorageEntries(
-  rawMsg: BilingualMessage,
-  maxPageBytes: number
-): StoredPageEntry[] {
-  const msg = stripWireMessageFields(rawMsg)
-  if (utf8ByteLength(msg) + 4 <= maxPageBytes) {
-    return [msg]
-  }
-
-  const srcSlices = splitStringForStorage(msg.sourceText, MAX_STORAGE_PART_TEXT_BYTES)
-  const engSlices = splitStringForStorage(msg.englishText, MAX_STORAGE_PART_TEXT_BYTES)
-  const rawPairs: { sourcePart: string; englishPart: string }[] = []
-
-  for (const s of srcSlices) {
-    rawPairs.push({ sourcePart: s, englishPart: '' })
-  }
-  for (const e of engSlices) {
-    rawPairs.push({ sourcePart: '', englishPart: e })
-  }
-  if (rawPairs.length === 0) {
-    rawPairs.push({ sourcePart: '', englishPart: '' })
-  }
-
-  const totalParts = rawPairs.length
-  return rawPairs.map((pair, idx) => ({
-    __partOf: msg.id,
-    partIndex: idx,
-    totalParts,
-    role: msg.role,
-    createdAt: msg.createdAt,
-    sourcePart: pair.sourcePart,
-    englishPart: pair.englishPart
-  }))
-}
-
-function encodeMessagesToStoragePages(
-  messages: readonly BilingualMessage[],
-  maxPageBytes: number
-): StoredPageEntry[][] {
-  if (messages.length === 0) return []
-  const flatEntries: StoredPageEntry[] = []
-  for (const msg of messages) {
-    flatEntries.push(...expandMessageToStorageEntries(msg, maxPageBytes))
-  }
-
-  const pages: StoredPageEntry[][] = []
-  let current: StoredPageEntry[] = []
-  let currentBytes = 2
-
-  for (const entry of flatEntries) {
-    const entryBytes = utf8ByteLength(entry) + 2
-    if (current.length > 0 && currentBytes + entryBytes > maxPageBytes) {
-      pages.push(current)
-      current = [entry]
-      currentBytes = entryBytes + 2
-    } else {
-      current.push(entry)
-      currentBytes += entryBytes
-    }
-  }
-  if (current.length > 0) pages.push(current)
-  return pages
 }
 
 function decodeStorageEntriesToMessages(entries: readonly unknown[]): BilingualMessage[] {
@@ -586,6 +532,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
     })
   const pollIntervalMs = deps.pollIntervalMs ?? 2500
   const tailSettleMs = deps.tailSettleMs ?? STREAMING_TAIL_SETTLE_MS
+  const eventHandlerBudgetMs = deps.eventHandlerBudgetMs ?? EVENT_HANDLER_BUDGET_MS
   const maxPollRetries = deps.maxPollRetries ?? MAX_POLL_RETRIES
   const hookTimeoutMs = deps.hookTimeoutMs ?? 1750
   const effectiveDraftCachePath: string | null =
@@ -637,19 +584,43 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
   >()
   const pendingRetryChunkCache = new Map<string, Map<string, string>>()
 
-  let storageChain: Promise<unknown> = Promise.resolve()
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let focusPollTimer: ReturnType<typeof setInterval> | null = null
   let lastBroadcastFocusKey = ''
   let disposed = false
 
-  function withStorageLock<T>(task: () => Promise<T>): Promise<T> {
-    const next = storageChain.then(task, task)
-    storageChain = next.then(
-      () => undefined,
-      () => undefined
-    )
-    return next
+  const effectiveDataDir: string | null =
+    deps.dataDir !== undefined
+      ? deps.dataDir
+      : isOfflineCheckProcess() || deps.cli !== undefined
+        ? null
+        : path.dirname(resolveDefaultDraftCacheFilePath({ modulePath: deps.modulePath }))
+
+  // Single owner of conversation history. Mutations are synchronous in-memory updates (atomic on the JS
+  // thread); persistence happens per session in the background, so no request ever waits on storage.
+  const store = createConversationStore({
+    dataDir: effectiveDataDir,
+    importLegacy: readLegacyConversations,
+    log: (msg) => orca.log(msg)
+  })
+
+  /** Runs a task and logs it when it is slow, so stalls are visible in `orca plugin logs`. */
+  async function timed<T>(label: string, task: () => Promise<T>): Promise<T> {
+    const started = Date.now()
+    try {
+      return await task()
+    } finally {
+      const elapsed = Date.now() - started
+      if (elapsed >= SLOW_OPERATION_LOG_MS) {
+        orca.log(`[bilingual] slow ${label}: ${elapsed} ms`)
+      }
+    }
+  }
+
+  function hostCallSignal(): AbortSignal | undefined {
+    return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(HOST_CALL_TIMEOUT_MS)
+      : undefined
   }
 
   function ensureDraftCacheLoaded(): void {
@@ -798,214 +769,81 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
     return out
   }
 
-  async function setStorageValueChecked(key: string, rawValue: unknown): Promise<void> {
-    const cleanValue = stripUndefined(rawValue)
-    const byteSize = utf8ByteLength(cleanValue)
-    if (byteSize > HOST_STORAGE_VALUE_HARD_LIMIT) {
-      throw new Error(
-        `Internal storage shard ${key} (${byteSize} bytes) exceeded ${HOST_STORAGE_VALUE_HARD_LIMIT} bytes`
-      )
-    }
-    await orca.storage.set(
-      key,
-      cleanValue as unknown as Parameters<typeof orca.storage.set>[1]
-    )
-  }
-
   /**
-   * Reads `bilingualConversationsV1` (both v1 plain map and v2 sharded index) and seamlessly reassembles
-   * overflow message pages and oversized message parts with 100% lossless fidelity.
+   * Reads the legacy v0.1.x history from `orca.storage` (plain v1 map or v2 sharded index with overflow
+   * pages and split message parts) for the one-time migration. Read-only: it never writes or deletes keys,
+   * and it reports every key it could not read instead of silently treating it as empty.
    */
-  async function loadConversationsUnlocked(): Promise<Record<string, ConversationRecord>> {
-    const raw = await orca.storage.get(STORAGE_CONVERSATIONS_KEY)
+  async function readLegacyConversations(): Promise<LegacyImportResult> {
+    const unreadableKeys: string[] = []
+    const readKey = async (key: string): Promise<unknown> => {
+      try {
+        return await orca.storage.get(key)
+      } catch {
+        unreadableKeys.push(key)
+        return null
+      }
+    }
+
+    const raw = await readKey(STORAGE_CONVERSATIONS_KEY)
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return {}
+      return { conversations: {}, unreadableKeys }
     }
 
     let inputMap: Record<string, ConversationRecord> = {}
-    if ('__shardedIndexV2' in raw && (raw as unknown as ShardedConversationsIndexV2).__shardedIndexV2 === true) {
-      const sharded = raw as unknown as ShardedConversationsIndexV2
+    if ('__shardedIndexV2' in raw && (raw as ShardedConversationsIndexV2).__shardedIndexV2 === true) {
+      const sharded = raw as ShardedConversationsIndexV2
       inputMap = { ...(sharded.inlineRecords ?? {}) }
-      if (Array.isArray(sharded.indexShardKeys) && sharded.indexShardKeys.length > 0) {
-        const shardValues = await Promise.all(
-          sharded.indexShardKeys.map((k) => orca.storage.get(k).catch(() => null))
-        )
-        for (const shard of shardValues) {
-          if (shard && typeof shard === 'object' && !Array.isArray(shard)) {
-            Object.assign(inputMap, shard as unknown as Record<string, ConversationRecord>)
-          }
+      for (const shardKey of sharded.indexShardKeys ?? []) {
+        const shard = await readKey(shardKey)
+        if (shard && typeof shard === 'object' && !Array.isArray(shard)) {
+          Object.assign(inputMap, shard as Record<string, ConversationRecord>)
+        } else if (!unreadableKeys.includes(shardKey)) {
+          unreadableKeys.push(shardKey)
         }
       }
     } else {
-      inputMap = raw as unknown as Record<string, ConversationRecord>
+      inputMap = raw as Record<string, ConversationRecord>
     }
 
-    const outMap: Record<string, ConversationRecord> = {}
-    let anyLegacyCleaned = false
-
+    const conversations: Record<string, ConversationRecord> = {}
     for (const [sid, rawConv] of Object.entries(inputMap)) {
       if (!rawConv || typeof rawConv !== 'object') continue
       const combinedEntries: unknown[] = []
-
-      if (Array.isArray(rawConv.overflowPageKeys) && rawConv.overflowPageKeys.length > 0) {
-        const pageValues = await Promise.all(
-          rawConv.overflowPageKeys.map((key) => orca.storage.get(key).catch(() => null))
-        )
-        for (const page of pageValues) {
-          if (Array.isArray(page)) {
-            combinedEntries.push(...page)
-          }
+      for (const pageKey of rawConv.overflowPageKeys ?? []) {
+        const page = await readKey(pageKey)
+        if (Array.isArray(page)) {
+          combinedEntries.push(...page)
+        } else if (!unreadableKeys.includes(pageKey)) {
+          unreadableKeys.push(pageKey)
         }
       }
       if (Array.isArray(rawConv.messages)) {
         combinedEntries.push(...rawConv.messages)
       }
-
       const fullMessages = decodeStorageEntriesToMessages(combinedEntries)
       const hydrated: ConversationRecord = {
         ...rawConv,
+        sessionId: rawConv.sessionId || sid,
         messages: fullMessages,
-        totalMessageCount: fullMessages.length,
-        windowStartIndex: 0,
-        hasEarlierMessages: false
+        totalMessageCount: fullMessages.length
       }
-      const norm = normalizeLegacyConversationRecord(hydrated)
-      outMap[sid] = norm.record
-      if (norm.cleaned) anyLegacyCleaned = true
+      delete hydrated.overflowPageKeys
+      delete hydrated.windowStartIndex
+      delete hydrated.hasEarlierMessages
+      conversations[sid] = normalizeLegacyConversationRecord(hydrated).record
     }
-
-    if (anyLegacyCleaned) {
-      await saveConversationsUnlocked(outMap).catch(() => undefined)
-    }
-    return outMap
+    return { conversations, unreadableKeys }
   }
 
-  /**
-   * Saves all conversations losslessly while guaranteeing EVERY `orca.storage.set` value stays strictly
-   * under 262,144 UTF-8 JSON bytes: oversized messages split into surrogate-safe `StoredMessagePart`s,
-   * conversations spill into `bilingualConvOverflowV1:<sid>:<idx>`, and large session indexes shard into
-   * `bilingualConvIndexShardV2:<idx>`.
-   */
-  async function saveConversationsUnlocked(
-    map: Record<string, ConversationRecord>
-  ): Promise<void> {
-    const existingKeys = await orca.storage.keys().catch(() => [] as string[])
-    const desiredManagedKeys = new Set<string>()
-    const rootOut: Record<string, ConversationRecord> = {}
-
-    const orderedEntries = Object.entries(map).sort(
-      ([, a], [, b]) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
-    )
-    let usedInlineRootBytes = 64
-
-    for (const [sid, conv] of orderedEntries) {
-      const fullMessages = (conv.messages ?? []).map(stripWireMessageFields)
-      const cleanBase: ConversationRecord = {
-        ...conv,
-        title: (conv.title || `Session ${sid.slice(0, 8)}`).slice(0, 512),
-        seenAssistantHashes: conv.seenAssistantHashes
-          ? conv.seenAssistantHashes.slice(-120)
-          : undefined,
-        syncCursor: conv.syncCursor
-          ? {
-              windowTokens: conv.syncCursor.windowTokens.slice(-MAX_WINDOW_TOKENS)
-            }
-          : undefined,
-        messages: fullMessages,
-        totalMessageCount: fullMessages.length,
-        windowStartIndex: undefined,
-        hasEarlierMessages: undefined,
-        overflowPageKeys: undefined
-      }
-
-      const inlineBytes = utf8ByteLength(cleanBase) + sid.length + 6
-      if (
-        inlineBytes <= MAX_STORAGE_INLINE_CONV_BYTES &&
-        usedInlineRootBytes + inlineBytes <= MAX_STORAGE_ROOT_INLINE_BUDGET_BYTES
-      ) {
-        rootOut[sid] = cleanBase
-        usedInlineRootBytes += inlineBytes
-      } else {
-        const pages = encodeMessagesToStoragePages(fullMessages, MAX_STORAGE_SINGLE_VALUE_BYTES)
-        const pageKeys: string[] = []
-        for (let idx = 0; idx < pages.length; idx++) {
-          const pageKey = `${STORAGE_OVERFLOW_PREFIX}${sid}:${idx}`
-          pageKeys.push(pageKey)
-          desiredManagedKeys.add(pageKey)
-          await setStorageValueChecked(pageKey, pages[idx])
-        }
-
-        const headerRecord: ConversationRecord = {
-          ...cleanBase,
-          messages: [],
-          totalMessageCount: fullMessages.length,
-          overflowPageKeys: pageKeys.length > 0 ? pageKeys : undefined
-        }
-        rootOut[sid] = headerRecord
-        usedInlineRootBytes += utf8ByteLength(headerRecord) + sid.length + 6
-      }
-    }
-
-    const cleanRootOut = stripUndefined(rootOut)
-    if (utf8ByteLength(cleanRootOut) <= MAX_STORAGE_SINGLE_VALUE_BYTES) {
-      await setStorageValueChecked(STORAGE_CONVERSATIONS_KEY, cleanRootOut)
-    } else {
-      const inlineRecords: Record<string, ConversationRecord> = {}
-      const shards: Record<string, ConversationRecord>[] = []
-      let currentShard: Record<string, ConversationRecord> = {}
-      let currentShardBytes = 2
-      let inlineBytes = 128
-
-      for (const [sid, rec] of Object.entries(cleanRootOut)) {
-        const entryBytes = utf8ByteLength(rec) + sid.length + 6
-        if (inlineBytes + entryBytes <= 120 * 1024 && shards.length === 0) {
-          inlineRecords[sid] = rec
-          inlineBytes += entryBytes
-        } else {
-          if (
-            Object.keys(currentShard).length > 0 &&
-            currentShardBytes + entryBytes > MAX_STORAGE_SINGLE_VALUE_BYTES
-          ) {
-            shards.push(currentShard)
-            currentShard = {}
-            currentShardBytes = 2
-          }
-          currentShard[sid] = rec
-          currentShardBytes += entryBytes
-        }
-      }
-      if (Object.keys(currentShard).length > 0) {
-        shards.push(currentShard)
-      }
-
-      const indexShardKeys: string[] = []
-      for (let idx = 0; idx < shards.length; idx++) {
-        const shardKey = `${STORAGE_INDEX_SHARD_PREFIX}${idx}`
-        indexShardKeys.push(shardKey)
-        desiredManagedKeys.add(shardKey)
-        await setStorageValueChecked(shardKey, shards[idx])
-      }
-
-      const rootEnvelope: ShardedConversationsIndexV2 = {
-        __shardedIndexV2: true,
-        indexShardKeys,
-        inlineRecords
-      }
-      await setStorageValueChecked(STORAGE_CONVERSATIONS_KEY, rootEnvelope)
-    }
-
-    // Clean up obsolete overflow or index-shard keys ONLY after root index write succeeded
-    for (const key of existingKeys) {
-      const isManaged =
-        key.startsWith(STORAGE_OVERFLOW_PREFIX) || key.startsWith(STORAGE_INDEX_SHARD_PREFIX)
-      if (isManaged && !desiredManagedKeys.has(key)) {
-        await orca.storage.delete(key).catch(() => undefined)
-      }
-    }
+  /** Resolves once history is loaded (from files, or from the legacy import on first start). */
+  function storeReady(): Promise<void> {
+    return store.ready
   }
 
-  function buildSummaries(map: Record<string, ConversationRecord>): ConversationSummary[] {
-    return Object.values(map)
+  function buildSummaries(): ConversationSummary[] {
+    return store
+      .all()
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, 200)
       .map(makeConversationSummary)
@@ -1138,21 +976,40 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
     ensurePollingLoop()
   }
 
-  async function resolveSessionsAndFocus(): Promise<{
+  type FocusState = {
     sessions: SessionSummary[]
     focusedWorkspaceKey: string | null
     focusedWorkspaceName: string | null
     focusedSessionId: string | null
     newlyCreatedSessionId: string | null
     nativeReadTransitionSid: string | null
-  }> {
+  }
+
+  let inFlightFocus: Promise<FocusState> | null = null
+
+  /**
+   * Session list + focus discovery (spawns `orca` CLI processes). Concurrent callers share one in-flight
+   * run, so polls, events and panel requests never stack up parallel CLI rounds.
+   */
+  function resolveSessionsAndFocus(): Promise<FocusState> {
+    if (!inFlightFocus) {
+      inFlightFocus = timed('session discovery', resolveSessionsAndFocusOnce).finally(() => {
+        inFlightFocus = null
+      })
+    }
+    return inFlightFocus
+  }
+
+  async function resolveSessionsAndFocusOnce(): Promise<FocusState> {
     const [rawSessions, hostCtx, hostAgentsRes, activeWt, hostWorkspacesRes] = await Promise.all([
       cli.listSessions().catch(() => [] as SessionSummary[]),
-      orca.host.call('workspace.readContext').catch(() => null),
-      orca.host.call('agents.list').catch(() => ({ agents: [] })),
+      orca.host.call('workspace.readContext', undefined, { signal: hostCallSignal() }).catch(() => null),
+      orca.host
+        .call('agents.list', undefined, { signal: hostCallSignal() })
+        .catch(() => ({ agents: [] })),
       cli.getActiveWorktreeInfo().catch(() => null),
       orca.host.has('workspace.list')
-        ? orca.host.call('workspace.list').catch(() => null)
+        ? orca.host.call('workspace.list', undefined, { signal: hostCallSignal() }).catch(() => null)
         : Promise.resolve(null)
     ])
 
@@ -1385,6 +1242,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
         for (const sid of Array.from(activeWatchingSessions)) {
           const retryInfo = pollRetryState.get(sid)
           if (retryInfo && now < retryInfo.nextRetryAt) {
+            continue
+          }
+          // A tick never queues behind a sync that is still running; the next tick picks it up.
+          if (inFlightSyncs.has(sid)) {
             continue
           }
           void syncOneSession(sid, undefined, { mode: 'auto', consumeGracePoll: true }).catch((err) => {
@@ -1690,13 +1551,13 @@ function findWindowOverlapWithWorkingTail(
     skippedStreamingTail?: boolean
     conversation: ConversationRecord | null
   }> {
-    const [focusState, initialMap, cfg] = await Promise.all([
+    const [focusState, , cfg] = await Promise.all([
       resolveSessionsAndFocus(),
-      withStorageLock(() => loadConversationsUnlocked()),
+      storeReady(),
       getEffectiveConfig()
     ])
 
-    const initialConv = initialMap[sessionId]
+    const initialConv = store.get(sessionId)
     const initialMsgIds = new Set((initialConv?.messages ?? []).map((m) => m.id))
     const liveRow = focusState.sessions.find((s) => s.orcaSessionId === sessionId)
     const targetEnv = environment || liveRow?.environment || initialConv?.environment
@@ -1822,14 +1683,15 @@ function findWindowOverlapWithWorkingTail(
     }
 
     // Commit under serialized storage mutex, re-checking delete epoch and merging concurrent user sends
-    const commitResult = await withStorageLock(async () => {
+    // Commit synchronously against the in-memory store: no await between reading the latest record and
+    // writing the merged one, so concurrent sends/deletes on the JS thread can never interleave.
+    const commitResult = (() => {
       if (disposed || (sessionDeleteEpoch.get(sessionId) ?? 0) !== epochAtStart) {
         return {
           aborted: true as const,
           syncedCount: 0,
           conversation: null as ConversationRecord | null,
-          summaries: [] as ConversationSummary[],
-          allConversations: {} as Record<string, ConversationRecord>
+          summaries: [] as ConversationSummary[]
         }
       }
 
@@ -1837,8 +1699,7 @@ function findWindowOverlapWithWorkingTail(
         deletedSessionBaselines.delete(sessionId)
       }
 
-      const freshMap = await loadConversationsUnlocked()
-      const latestConv = freshMap[sessionId]
+      const latestConv = store.get(sessionId)
       const concurrentUserSendAdded = Boolean(
         latestConv?.messages.some((m) => m.role === 'user' && !initialMsgIds.has(m.id))
       )
@@ -1983,18 +1844,16 @@ function findWindowOverlapWithWorkingTail(
       }
 
       if (mergedConv && needsPersist) {
-        freshMap[sessionId] = mergedConv
-        await saveConversationsUnlocked(freshMap)
+        store.set(mergedConv)
       }
 
       return {
         aborted: false as const,
         syncedCount: newlyTranslated.length,
         conversation: mergedConv ?? null,
-        summaries: buildSummaries(freshMap),
-        allConversations: freshMap
+        summaries: newlyTranslated.length > 0 ? buildSummaries() : []
       }
-    })
+    })()
 
     if (commitResult.aborted) {
       return { syncedCount: 0, sessionState, conversation: null }
@@ -2019,8 +1878,8 @@ function findWindowOverlapWithWorkingTail(
       lastSyncedRemoteStamp.set(sessionId, `${sessionState}:${liveRow.updatedAt}`)
     }
 
+    // Push only the changed conversation (windowed) plus summaries; never the whole history map.
     postStateUpdatedSafe({
-      conversations: commitResult.syncedCount > 0 ? commitResult.allConversations : undefined,
       updatedConversation:
         commitResult.syncedCount > 0 ? commitResult.conversation : undefined,
       conversationSummaries:
@@ -2134,7 +1993,7 @@ function findWindowOverlapWithWorkingTail(
     sessions: readonly SessionSummary[]
   ): Promise<void> {
     if (disposed || sessions.length === 0) return
-    const storedMap = await withStorageLock(() => loadConversationsUnlocked()).catch(() => ({} as Record<string, ConversationRecord>))
+    await storeReady()
 
     for (const s of sessions) {
       const sid = s.orcaSessionId
@@ -2147,7 +2006,7 @@ function findWindowOverlapWithWorkingTail(
         }
       }
 
-      const conv = storedMap[sid]
+      const conv = store.get(sid)
       const isTracked = Boolean(conv) || handoffWatchedSessions.has(sid)
       if (s.state === 'working' && (isTracked || s.isFocusedWorkspace)) {
         watchSessionContinuously(sid)
@@ -2160,7 +2019,7 @@ function findWindowOverlapWithWorkingTail(
         const hasLegacyDeadlockCursor = Boolean(
           conv?.syncCursor?.pendingNewUserTurn || conv?.syncCursor?.preSendTokens
         )
-        if (hasLegacyDeadlockCursor || prevStamp !== stamp) {
+        if ((hasLegacyDeadlockCursor || prevStamp !== stamp) && !inFlightSyncs.has(sid)) {
           void syncOneSession(sid, s.environment).catch((err) => {
             void handleBackgroundSyncFailure(sid, err)
           })
@@ -2169,7 +2028,35 @@ function findWindowOverlapWithWorkingTail(
     }
   }
 
-  async function broadcastFocusAndNewTabs(): Promise<void> {
+  let broadcastRunning: Promise<void> | null = null
+  let broadcastRerun = false
+
+  /**
+   * Coalesces focus broadcasts: at most one runs at a time, and any number of requests made while it runs
+   * collapse into a single follow-up run. Events and the focus poll call this and never wait on each other.
+   */
+  function broadcastFocusAndNewTabs(): Promise<void> {
+    if (disposed) return Promise.resolve()
+    if (broadcastRunning) {
+      broadcastRerun = true
+      return broadcastRunning
+    }
+    broadcastRunning = (async () => {
+      try {
+        do {
+          broadcastRerun = false
+          await broadcastFocusAndNewTabsOnce().catch((err) => {
+            orca.log(`[bilingual] focus broadcast failed: ${sanitizeSensitiveText(err, 160)}`)
+          })
+        } while (broadcastRerun && !disposed)
+      } finally {
+        broadcastRunning = null
+      }
+    })()
+    return broadcastRunning
+  }
+
+  async function broadcastFocusAndNewTabsOnce(): Promise<void> {
     if (disposed) return
     const focusState = await resolveSessionsAndFocus().catch(() => null)
     if (!focusState) return
@@ -2275,62 +2162,67 @@ function findWindowOverlapWithWorkingTail(
   })
 
   // Listen to agent & workspace events without stealing focus to background-completing tabs
+  // Event handlers start their work and return within EVENT_HANDLER_BUDGET_MS; the work keeps running in
+  // the background. Orca kills a worker whose event handler runs for 300 s, so they must never wait on
+  // discovery, translation or another sync.
   orca.events.on('agent.status.changed', async (payload) => {
     const orcaSid = extractOrcaSessionIdFromPaneKey(payload.paneKey)
     if (orcaSid && payload.state === 'working') {
       retryExhaustedAtUpdatedAt.delete(orcaSid)
       watchSessionContinuously(orcaSid)
     }
-    await broadcastFocusAndNewTabs()
+    const work: Promise<unknown>[] = [broadcastFocusAndNewTabs()]
     if (payload.state === 'waiting' || payload.state === 'done') {
+      await storeReady()
       const targets = new Set<string>(activeWatchingSessions)
-      if (orcaSid) {
-        const storedMap = await withStorageLock(() => loadConversationsUnlocked()).catch(() => ({}))
-        if (
-          activeWatchingSessions.has(orcaSid) ||
+      if (
+        orcaSid &&
+        (activeWatchingSessions.has(orcaSid) ||
           handoffWatchedSessions.has(orcaSid) ||
-          Boolean(storedMap[orcaSid])
-        ) {
-          targets.add(orcaSid)
-        }
+          store.has(orcaSid))
+      ) {
+        targets.add(orcaSid)
       }
       for (const sid of targets) {
-        await syncOneSession(sid).catch((err) => {
-          void handleBackgroundSyncFailure(sid, err)
-        })
+        work.push(
+          syncOneSession(sid).catch((err) => {
+            void handleBackgroundSyncFailure(sid, err)
+          })
+        )
       }
     }
+    await settleWithin(Promise.all(work), eventHandlerBudgetMs)
   })
 
   orca.events.on('workspace.changed', async () => {
     lastNativeFocusedSessionId = null
-    await broadcastFocusAndNewTabs()
+    await settleWithin(broadcastFocusAndNewTabs(), eventHandlerBudgetMs)
   })
 
   if (pollIntervalMs < 10000 && !isOfflineCheckProcess()) {
     focusPollTimer = setInterval(() => {
-      void broadcastFocusAndNewTabs().catch(() => undefined)
+      void broadcastFocusAndNewTabs()
     }, 3000)
     focusPollTimer.unref?.()
   }
 
   // Panel RPC Handlers
   orca.panels.handle('bilingual.getState', async (): Promise<FullStateSnapshot> => {
-    const [focusState, fullConversations, cfg] = await Promise.all([
+    const [focusState, , cfg] = await Promise.all([
       resolveSessionsAndFocus(),
-      withStorageLock(() => loadConversationsUnlocked()),
+      storeReady(),
       getEffectiveConfig()
     ])
     lastBroadcastWorkspaceKey = focusState.focusedWorkspaceKey
     lastBroadcastFocusKey = `${focusState.focusedWorkspaceKey ?? ''}::${focusState.focusedSessionId ?? ''}`
     void monitorOpenSessionsInBackground(focusState.sessions)
 
-    const summaries = buildSummaries(fullConversations)
+    const summaries = buildSummaries()
     const windowedConversations: Record<string, ConversationRecord> = {}
     let usedConvBytes = 2
 
     // Prioritize focused session first, then newest conversations within the 1 MiB request budget
-    const orderedConvs = Object.values(fullConversations).sort((a, b) => {
+    const orderedConvs = store.all().sort((a, b) => {
       if (a.sessionId === focusState.focusedSessionId) return -1
       if (b.sessionId === focusState.focusedSessionId) return 1
       return b.updatedAt - a.updatedAt
@@ -2372,8 +2264,8 @@ function findWindowOverlapWithWorkingTail(
   })
 
   orca.panels.handle('bilingual.getConversationPage', async (input) => {
-    const fullMap = await withStorageLock(() => loadConversationsUnlocked())
-    const fullConv = fullMap[input.sessionId]
+    await storeReady()
+    const fullConv = store.get(input.sessionId)
     if (!fullConv) {
       return { conversation: null }
     }
@@ -2387,75 +2279,9 @@ function findWindowOverlapWithWorkingTail(
     })
   })
 
-  async function loadSingleConversationUnlocked(
-    targetSessionId: string
-  ): Promise<ConversationRecord | null> {
-    const raw = await orca.storage.get(STORAGE_CONVERSATIONS_KEY)
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return null
-    }
-
-    let rawConv: ConversationRecord | undefined
-    if (
-      '__shardedIndexV2' in raw &&
-      (raw as unknown as ShardedConversationsIndexV2).__shardedIndexV2 === true
-    ) {
-      const sharded = raw as unknown as ShardedConversationsIndexV2
-      if (
-        sharded.inlineRecords &&
-        Object.prototype.hasOwnProperty.call(sharded.inlineRecords, targetSessionId)
-      ) {
-        rawConv = sharded.inlineRecords[targetSessionId]
-      } else if (Array.isArray(sharded.indexShardKeys)) {
-        for (const shardKey of sharded.indexShardKeys) {
-          const shard = await orca.storage.get(shardKey).catch(() => null)
-          if (
-            shard &&
-            typeof shard === 'object' &&
-            !Array.isArray(shard) &&
-            Object.prototype.hasOwnProperty.call(shard, targetSessionId)
-          ) {
-            rawConv = (shard as unknown as Record<string, ConversationRecord>)[targetSessionId]
-            break
-          }
-        }
-      }
-    } else if (Object.prototype.hasOwnProperty.call(raw, targetSessionId)) {
-      rawConv = (raw as unknown as Record<string, ConversationRecord>)[targetSessionId]
-    }
-
-    if (!rawConv || typeof rawConv !== 'object') {
-      return null
-    }
-
-    const combinedEntries: unknown[] = []
-    if (Array.isArray(rawConv.overflowPageKeys) && rawConv.overflowPageKeys.length > 0) {
-      const pageValues = await Promise.all(
-        rawConv.overflowPageKeys.map((key) => orca.storage.get(key).catch(() => null))
-      )
-      for (const page of pageValues) {
-        if (Array.isArray(page)) {
-          combinedEntries.push(...page)
-        }
-      }
-    }
-    if (Array.isArray(rawConv.messages)) {
-      combinedEntries.push(...rawConv.messages)
-    }
-
-    const fullMessages = decodeStorageEntriesToMessages(combinedEntries)
-    return {
-      ...rawConv,
-      messages: fullMessages,
-      totalMessageCount: fullMessages.length,
-      windowStartIndex: 0,
-      hasEarlierMessages: false
-    }
-  }
-
   orca.panels.handle('bilingual.getMessageChunk', async (input) => {
-    const fullConv = await withStorageLock(() => loadSingleConversationUnlocked(input.sessionId))
-    const msg = fullConv?.messages.find((m) => m.id === input.messageId)
+    await storeReady()
+    const msg = store.get(input.sessionId)?.messages.find((m) => m.id === input.messageId)
     if (!msg) {
       return {
         found: false,
@@ -2562,14 +2388,11 @@ function findWindowOverlapWithWorkingTail(
         lastSyncedRemoteStamp.set(sessionId, `${liveRow.state}:${liveRow.updatedAt}`)
       }
 
-      const existingConv = await withStorageLock(async () => {
-        const map = await loadConversationsUnlocked()
-        const cur = map[sessionId]
-        if (!cur) {
-          handoffBaselineTokens.set(sessionId, preSendTokens)
-        }
-        return cur ?? null
-      })
+      await storeReady()
+      const existingConv = store.get(sessionId) ?? null
+      if (!existingConv) {
+        handoffBaselineTokens.set(sessionId, preSendTokens)
+      }
 
       const copyRes = await copyFn(englishCore)
       const { slice: wireEnglish, nextOffset } = takeMaxJsonUtf8Prefix(
@@ -2702,10 +2525,10 @@ function findWindowOverlapWithWorkingTail(
       createdAt: sendCompletedAt
     }
 
-    const { updatedConv, summaries, allConversations } = await withStorageLock(async () => {
+    await storeReady()
+    const { updatedConv, summaries } = (() => {
       deletedSessionBaselines.delete(targetSessionId)
-      const conversations = await loadConversationsUnlocked()
-      const existing = conversations[targetSessionId]
+      const existing = store.get(targetSessionId)
       const mergedHashes = Array.from(
         new Set([...(existing?.seenAssistantHashes ?? []), ...preSendHashes])
       ).slice(-200)
@@ -2747,14 +2570,12 @@ function findWindowOverlapWithWorkingTail(
             messages: [userMessage]
           }
 
-      conversations[targetSessionId] = nextConv
-      await saveConversationsUnlocked(conversations)
+      store.set(nextConv)
       return {
         updatedConv: nextConv,
-        summaries: buildSummaries(conversations),
-        allConversations: conversations
+        summaries: buildSummaries()
       }
-    })
+    })()
 
     applyDraftCacheUpdates(
       sessionId === targetSessionId
@@ -2769,7 +2590,6 @@ function findWindowOverlapWithWorkingTail(
     const wireUserMessage = projectMessageForWire(userMessage, 128 * 1024)
 
     postStateUpdatedSafe({
-      conversations: allConversations,
       updatedConversation: updatedConv,
       conversationSummaries: summaries,
       sessions: focusState.sessions,
@@ -2802,7 +2622,8 @@ function findWindowOverlapWithWorkingTail(
           .slice(-MAX_WINDOW_TOKENS)
       : null
 
-    const { summaries, allConversations } = await withStorageLock(async () => {
+    await storeReady()
+    const { summaries } = (() => {
       sessionDeleteEpoch.set(sessionId, (sessionDeleteEpoch.get(sessionId) ?? 0) + 1)
       activeWatchingSessions.delete(sessionId)
       idleGracePolls.delete(sessionId)
@@ -2817,23 +2638,17 @@ function findWindowOverlapWithWorkingTail(
       settledTailTranslations.delete(sessionId)
       ensurePollingLoop()
 
-      const conversations = await loadConversationsUnlocked()
-      const existingTokens = conversations[sessionId]?.syncCursor?.windowTokens
+      const existingTokens = store.get(sessionId)?.syncCursor?.windowTokens
       const effectiveBaseline = baselineTokens ?? existingTokens
       if (effectiveBaseline && effectiveBaseline.length > 0) {
         deletedSessionBaselines.set(sessionId, effectiveBaseline)
       }
 
-      delete conversations[sessionId]
-      await saveConversationsUnlocked(conversations)
-      return {
-        summaries: buildSummaries(conversations),
-        allConversations: conversations
-      }
-    })
+      store.delete(sessionId)
+      return { summaries: buildSummaries() }
+    })()
 
     postStateUpdatedSafe({
-      conversations: allConversations,
       deletedSessionId: sessionId,
       conversationSummaries: summaries,
       activeSessionIds: Array.from(activeWatchingSessions),
@@ -2949,6 +2764,8 @@ function findWindowOverlapWithWorkingTail(
 
   return () => {
     disposed = true
+    // Persist any debounced history writes before the worker stops (worker saves restart it).
+    store.close()
     if (pollTimer) {
       clearInterval(pollTimer)
       pollTimer = null

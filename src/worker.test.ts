@@ -20,7 +20,8 @@ import {
   protectCodeBlocks,
   restoreCodeBlocks,
   sanitizeSensitiveText,
-  translateMarkdown
+  translateMarkdown,
+  type HttpPostJsonFn
 } from './translator'
 import {
   createOrcaCliAdapter,
@@ -754,6 +755,7 @@ test('preserves >1.2 MiB history losslessly while keeping all posts <256 KiB and
     messages: legacyMessages
   }
 
+  const hugeDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bilingual-huge-test-'))
   const host = mockHost({
     secrets: { dashscopeApiKey: 'sk-huge-history-key-123456' },
     storage: {
@@ -808,7 +810,8 @@ test('preserves >1.2 MiB history losslessly while keeping all posts <256 KiB and
         cleanup = createWorkerRuntime(orca, {
           cli: fakeCli,
           httpPostJson: fakeHttp,
-          pollIntervalMs: 60000
+          pollIntervalMs: 60000,
+          dataDir: hugeDataDir
         })
       },
       deactivate() {
@@ -844,11 +847,23 @@ test('preserves >1.2 MiB history losslessly while keeping all posts <256 KiB and
     )
   }
 
-  // Verify storage sharded into overflow keys and retained all 62 messages losslessly!
-  const storedKeys = Object.keys(host.data().storage)
-  assert.ok(
-    storedKeys.some((k) => k.startsWith('bilingualConvOverflowV1:huge-sess-1:')),
-    'Expected oversized conversation to spill older chunks into overflow storage keys'
+  // History lives in one file per session; the legacy `orca.storage` copy is only read (never rewritten)
+  await new Promise((r) => setTimeout(r, 450))
+  const sessionFile = path.join(hugeDataDir, 'conversations-v2', 'huge-sess-1.json')
+  const storedFile = JSON.parse(fs.readFileSync(sessionFile, 'utf8')) as {
+    conversation: ConversationRecord
+  }
+  assert.equal(storedFile.conversation.messages.length, 62, 'Session file must hold all 62 messages')
+  assert.equal(
+    storedFile.conversation.messages[60].sourceText,
+    legacyMessages[60].sourceText,
+    'Giant message must be stored byte-for-byte'
+  )
+  assert.ok(fs.existsSync(path.join(hugeDataDir, 'conversations-v2', 'manifest.json')))
+  assert.deepEqual(
+    Object.keys(host.data().storage).sort(),
+    ['bilingualConversationsV1'],
+    'Migration must leave legacy storage untouched and write no new storage keys'
   )
 
   // Page backwards from end to start via `bilingual.getConversationPage` and verify 100% lossless recovery!
@@ -872,15 +887,11 @@ test('preserves >1.2 MiB history losslessly while keeping all posts <256 KiB and
   assert.equal(collectedIds[0], 'legacy_0')
   assert.equal(collectedIds[60], 'legacy_giant_60')
 
-  // Deleting history cleans up all overflow keys as well
+  // Deleting history removes the session file
   await worker.request('bilingual.deleteHistory', { sessionId: 'huge-sess-1' })
-  const keysAfterDelete = Object.keys(host.data().storage)
-  assert.ok(
-    !keysAfterDelete.some((k) => k.startsWith('bilingualConvOverflowV1:huge-sess-1:')),
-    'Overflow keys must be cleaned up when history is deleted'
-  )
-
   await worker.deactivate()
+  assert.ok(!fs.existsSync(sessionFile), 'Session file must be removed when history is deleted')
+  fs.rmSync(hugeDataDir, { recursive: true, force: true })
 })
 
 test('resolves non-local formal install pluginKey, enforces explicit CSV import, keyring fallback/delete, and 0600 temp cleanup', async () => {
@@ -941,6 +952,19 @@ test('resolves non-local formal install pluginKey, enforces explicit CSV import,
   assert.equal(isOfflineCheckProcess(['node', 'orca', 'plugin', 'check', '.'], [], {}), true)
   assert.equal(isOfflineCheckProcess(['node', 'worker.js'], ['--test'], {}), true)
   assert.equal(isOfflineCheckProcess(['node', 'plugin-worker-host.js'], [], {}), false)
+  // `orca plugin check` worker: argv is just Orca.exe; detected via its env var and test register import.
+  assert.equal(
+    isOfflineCheckProcess(['C:\\Orca\\Orca.exe'], [], { ORCA_PLUGIN_CHECK_PANELS: '{}' }),
+    true
+  )
+  assert.equal(
+    isOfflineCheckProcess(
+      ['C:\\Orca\\Orca.exe'],
+      ['--import', 'file:///C:/Orca/resources/plugins/declarative/orca-test-register.mjs'],
+      {}
+    ),
+    true
+  )
 
   // 4. Default universal endpoint, zero implicit CSV read at startup, explicit CSV import, keyring fallback & clearApiKey
   let csvReads = 0
@@ -1031,6 +1055,8 @@ test('auto-translates background-completed structured-agent-session Tab A on del
   const sidA = '11111111-1111-4111-8111-111111111111'
   const sidB = '22222222-2222-4222-8222-222222222222'
   const paneKeyA = `structured-agent-session-${sidA}:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa`
+  // Real per-session history files shared by both worker instances, so the restart below hydrates from disk.
+  const tabDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bilingual-tab-test-'))
 
   let activeWorkspaceId = 'wt-shared'
   let stateA = 'waiting'
@@ -1147,7 +1173,8 @@ test('auto-translates background-completed structured-agent-session Tab A on del
         cleanup1 = createWorkerRuntime(orca, {
           cli: makeCli(),
           httpPostJson: fakeHttp,
-          pollIntervalMs: 40
+          pollIntervalMs: 40,
+          dataDir: tabDataDir
         })
       },
       deactivate() {
@@ -1251,7 +1278,8 @@ test('auto-translates background-completed structured-agent-session Tab A on del
         cleanup2 = createWorkerRuntime(orca, {
           cli: makeCli(),
           httpPostJson: fakeHttp,
-          pollIntervalMs: 60000
+          pollIntervalMs: 60000,
+          dataDir: tabDataDir
         })
       },
       deactivate() {
@@ -1299,12 +1327,14 @@ test('auto-translates background-completed structured-agent-session Tab A on del
   assert.equal(snap2.conversations[sidB], undefined)
 
   await worker2.deactivate()
+  fs.rmSync(tabDataDir, { recursive: true, force: true })
 })
 
-test('handles near-256KiB boundaries, >256KiB single messages, multi-session cumulative >256KiB storage, restart hydration, and zero redundant HTTP retries', async () => {
+test('handles near-256KiB boundaries, >256KiB single messages, multi-session histories, legacy storage migration to per-session files, restart hydration, and zero redundant HTTP retries', async () => {
   const HOST_STORAGE_VALUE_LIMIT = 262_144
   const HOST_STORAGE_TOTAL_LIMIT = 5_242_880
   const HOST_STORAGE_KEY_LIMIT = 1024
+  const strictDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bilingual-strict-test-'))
 
   // 0. Exact critical boundary test (`262,143` / `262,144` / `262,145` UTF-8 JSON bytes) with 3-byte CJK, 4-byte emoji, and JSON escapes
   const boundarySeed = '边界“转义”\n🧪🚀\\段'.repeat(18_000)
@@ -1588,6 +1618,7 @@ test('handles near-256KiB boundaries, >256KiB single messages, multi-session cum
           cli: fakeCli,
           httpPostJson: fakeHttp,
           pollIntervalMs: 35,
+          dataDir: strictDataDir,
           maxPollRetries: 3
         })
       },
@@ -1630,15 +1661,12 @@ test('handles near-256KiB boundaries, >256KiB single messages, multi-session cum
   assert.equal(sync2Res.syncedCount, 1)
   assert.ok(byteLen(sync2Res) < HOST_REQUEST_LIMIT_BYTES)
 
-  // Verify NO `value exceeds 262144 bytes` error ever occurred, and every storage.set stayed strictly <= 262,144 B
+  // History is persisted to per-session files, never to `orca.storage` (no 262,144-byte value limit to hit)
   const valueExceedsErrors = worker1.posts
     .map((p) => (p.payload as { syncError?: { message: string } | null })?.syncError?.message)
     .filter((m): m is string => Boolean(m && m.includes('262144')))
   assert.deepEqual(valueExceedsErrors, [])
-  assert.ok(
-    maxObservedSingleSetBytes > 0 && maxObservedSingleSetBytes <= HOST_STORAGE_VALUE_LIMIT,
-    `Every storage.set value (${maxObservedSingleSetBytes} B) must stay <= ${HOST_STORAGE_VALUE_LIMIT} B`
-  )
+  assert.equal(maxObservedSingleSetBytes, 0, 'History must never be written to orca.storage')
 
   // Verify all `panels.post` payloads stayed strictly < 256 KiB
   for (const post of worker1.posts) {
@@ -1695,7 +1723,12 @@ test('handles near-256KiB boundaries, >256KiB single messages, multi-session cum
 
   await worker1.deactivate()
 
-  // 2. Restart worker on the SAME `backingStore` -> verify legacy v0.1.0, legacy v1 overflow, 32 sharded index sessions, and new >650KiB multi-part message all hydrate losslessly AND switch-back does not re-translate!
+  // The migration left the legacy keys untouched; remove them now to prove the restart hydrates from files only.
+  assert.ok(backingStore.bilingualConversationsV1, 'Legacy root key must be left in place for rollback')
+  assert.ok(backingStore['bilingualConvOverflowV1:legacy-v1-overflow:0'])
+  for (const key of Object.keys(backingStore)) delete backingStore[key]
+
+  // 2. Restart worker on the SAME data folder -> verify legacy v0.1.0, legacy v1 overflow, 32 archived sessions, and new >650KiB message all hydrate losslessly AND switch-back does not re-translate!
   const callsBeforeRestart = new Map(chunkHttpCallCounts)
   const host2 = makeStrictStorageHost()
   let cleanup2: (() => void) | null = null
@@ -1705,7 +1738,8 @@ test('handles near-256KiB boundaries, >256KiB single messages, multi-session cum
         cleanup2 = createWorkerRuntime(orca, {
           cli: fakeCli,
           httpPostJson: fakeHttp,
-          pollIntervalMs: 60000
+          pollIntervalMs: 60000,
+          dataDir: strictDataDir
         })
       },
       deactivate() {
@@ -1733,8 +1767,14 @@ test('handles near-256KiB boundaries, >256KiB single messages, multi-session cum
   const resync1 = await worker2.request('bilingual.syncSession', { sessionId: sid1 })
   assert.equal(resync1.syncedCount, 0)
   assert.deepEqual(chunkHttpCallCounts, callsBeforeRestart)
+  assert.equal(
+    stateSnap2.conversationSummaries?.filter((s) => s.sessionId.startsWith('archived-idx-session-')).length,
+    32,
+    'All 32 archived legacy sessions must survive migration and restart'
+  )
 
   await worker2.deactivate()
+  fs.rmSync(strictDataDir, { recursive: true, force: true })
 })
 
 test('identifies Bot Home Chat, secondary Bot chats, and remounted Bot folders while keeping normal Git & folder Agent sends intact and preventing source leakage', async () => {
@@ -2671,6 +2711,112 @@ test('translates a settled final reply while background tasks keep the session `
       'The background build finished successfully.'
     ]
   )
+
+  await worker.deactivate()
+})
+
+test('a hung agent read never blocks event handlers, panel requests, or stacks up polls (freeze regression)', async () => {
+  const sidHung = '55555555-5555-4555-8555-555555555555'
+  const sidOk = '66666666-6666-4666-8666-666666666666'
+  let hungReads = 0
+  let listCalls = 0
+  const fakeCli = makeFakeCli({
+    async listSessions() {
+      listCalls++
+      return [
+        {
+          orcaSessionId: sidHung,
+          environment: 'local',
+          kind: 'chat',
+          agent: 'claude',
+          workspace: 'ws',
+          worktreeId: 'wt',
+          title: 'Hung Session',
+          state: 'working',
+          updatedAt: 1795000000000,
+          isFocusedWorkspace: true
+        },
+        {
+          orcaSessionId: sidOk,
+          environment: 'local',
+          kind: 'chat',
+          agent: 'claude',
+          workspace: 'ws',
+          worktreeId: 'wt',
+          title: 'Healthy Session',
+          state: 'done',
+          updatedAt: 1795000000000,
+          isFocusedWorkspace: true
+        }
+      ]
+    },
+    async readSession(sessionId) {
+      if (sessionId === sidHung) {
+        hungReads++
+        return new Promise(() => undefined)
+      }
+      return {
+        orcaSessionId: sessionId,
+        kind: 'chat',
+        agent: 'claude',
+        state: 'done',
+        entries: [
+          { kind: 'message', role: 'user', text: 'Question for the healthy session.' },
+          { kind: 'message', role: 'assistant', text: 'Healthy answer.' }
+        ]
+      }
+    }
+  })
+  const fakePost: HttpPostJsonFn = async (_url, _headers, body) => {
+    const text = (JSON.parse(body) as { messages: Array<{ content: string }> }).messages[0]?.content ?? ''
+    return { status: 200, text: JSON.stringify({ choices: [{ message: { content: `【译】${text}` } }] }) }
+  }
+  const worker = await mountWorker(
+    {
+      default: (orca: OrcaWorkerApi) =>
+        createWorkerRuntime(orca, {
+          cli: fakeCli,
+          httpPostJson: fakePost,
+          pollIntervalMs: 20,
+          eventHandlerBudgetMs: 50,
+          draftCacheFilePath: null
+        })
+    },
+    { host: mockHost({ secrets: { dashscopeApiKey: 'test-key-hung' } }) }
+  )
+
+  // The hung session starts being watched; its first sync blocks forever inside `agent read`.
+  const t0 = Date.now()
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'wt',
+    paneKey: `structured-agent-session-${sidHung}:tab`,
+    state: 'working',
+    receivedAt: Date.now()
+  })
+  await new Promise((r) => setTimeout(r, 200))
+
+  // Many poll ticks later there is still exactly one read in flight: ticks skip busy sessions.
+  assert.equal(hungReads, 1, 'Poll ticks must not stack reads behind a hung sync')
+
+  // A status event for the hung session returns within its budget even though its sync can never finish.
+  const t1 = Date.now()
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'wt',
+    paneKey: `structured-agent-session-${sidHung}:tab`,
+    state: 'done',
+    receivedAt: Date.now()
+  })
+  assert.ok(Date.now() - t1 < 1000, `Event handler took ${Date.now() - t1} ms with a hung sync`)
+
+  // Panel requests are answered from memory and other sessions keep syncing normally.
+  const t2 = Date.now()
+  const snap = await worker.request('bilingual.getState')
+  assert.ok(Date.now() - t2 < 1000, 'getState must not wait on a hung sync')
+  assert.ok(snap.sessions.some((s) => s.orcaSessionId === sidHung))
+  const ok = await worker.request('bilingual.syncSession', { sessionId: sidOk })
+  assert.equal(ok.syncedCount, 1, 'A hung session must not block syncing another session')
+  assert.ok(Date.now() - t0 < 5000)
+  assert.ok(listCalls > 0)
 
   await worker.deactivate()
 })
