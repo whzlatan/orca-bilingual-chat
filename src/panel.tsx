@@ -7,6 +7,7 @@ import {
   Box,
   Button,
   Callout,
+  Collapsible,
   EmptyState,
   Heading,
   IconButton,
@@ -47,6 +48,14 @@ import {
 const activeTab = atom('activeTab', 'chat', { persist: 'plugin' })
 const selectedSessionId = atom<string>('new')
 const autoFollowTabAtom = atom('autoFollowTab', true, { persist: 'plugin' })
+/**
+ * Components panels cannot set a scroll position, so a scroll box always opens at its top. The output
+ * keeps chronological order but folds everything before the latest turn into a collapsed section, so the
+ * latest messages are in view on open. Per session, memory-only: every panel open starts folded.
+ */
+const olderMessagesOpenAtom = atom<Record<string, boolean>>({})
+/** Most messages shown unfolded: the latest user message and the replies after it, capped. */
+const LATEST_TURN_MAX_MESSAGES = 3
 const selectedNewAgent = atom('selectedNewAgent', 'claude', { persist: 'plugin' })
 
 // Legacy workspace-persisted draft atoms kept solely for one-time non-destructive upgrade migration;
@@ -1549,22 +1558,61 @@ function renderChatTab() {
         </Box>
       ) : (
         <Box scroll="y" maxHeight={380} gap="sm" padding="xs" border radius="md">
-          {hasEarlier ? (
-            <Row justify="center">
-              <Button
-                size="xs"
-                variant="outline"
-                icon="expand"
-                disabled={isLoadingPage}
-                onPress={() => handleLoadEarlierMessages(currentSid)}
-              >
-                {isLoadingPage
-                  ? '正在加载更早记录…'
-                  : `加载更早历史消息（还有 ${currentConv.windowStartIndex ?? 0} 条）`}
-              </Button>
-            </Row>
-          ) : null}
-          {renderedMessages.list.map((msg) => renderMessageCard(currentSid, msg))}
+          {(() => {
+            // Chronological order. The latest turn (last user message and the replies after it, at most
+            // LATEST_TURN_MAX_MESSAGES) is shown; everything older is folded above it, so the newest
+            // messages are in view when the panel opens.
+            const list = renderedMessages.list
+            let lastUserIdx = -1
+            for (let i = list.length - 1; i >= 0; i--) {
+              if (list[i].role === 'user') {
+                lastUserIdx = i
+                break
+              }
+            }
+            const tailStart = Math.max(lastUserIdx, list.length - LATEST_TURN_MAX_MESSAGES, 0)
+            const folded = list.slice(0, tailStart)
+            const latest = list.slice(tailStart)
+            const unloadedCount = hasEarlier ? (currentConv.windowStartIndex ?? 0) : 0
+            const olderCount = folded.length + unloadedCount
+            const olderOpen = Boolean(read(olderMessagesOpenAtom)[currentSid])
+
+            const loadEarlier = hasEarlier ? (
+              <Row key="load-earlier" justify="center">
+                <Button
+                  size="xs"
+                  variant="outline"
+                  icon="expand"
+                  disabled={isLoadingPage}
+                  onPress={() => handleLoadEarlierMessages(currentSid)}
+                >
+                  {isLoadingPage
+                    ? '正在加载更早记录…'
+                    : `加载更早历史消息（还有 ${currentConv.windowStartIndex ?? 0} 条）`}
+                </Button>
+              </Row>
+            ) : null
+
+            return [
+              olderCount > 0 ? (
+                <Collapsible
+                  key="older-messages"
+                  title={`更早的 ${olderCount} 条消息`}
+                  description={olderOpen ? undefined : '点击展开查看'}
+                  open={olderOpen}
+                  onChange={(open) =>
+                    set(olderMessagesOpenAtom, { ...read(olderMessagesOpenAtom), [currentSid]: open })
+                  }
+                >
+                  <Stack gap="sm">
+                    {loadEarlier}
+                    {folded.map((msg) => renderMessageCard(currentSid, msg))}
+                  </Stack>
+                </Collapsible>
+              ) : null,
+              ...latest.map((msg) => renderMessageCard(currentSid, msg))
+            ]
+          })()}
         </Box>
       )}
 

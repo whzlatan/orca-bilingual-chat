@@ -377,6 +377,25 @@ test('pages earlier messages on oversized history, surfaces polling errors, and 
   })
 
   const view = await mount(panel, { host })
+
+  // Chronological order; the latest turn is shown and older history (incl. the pager) is folded above it,
+  // so the newest messages are in view on open without scrolling.
+  const orderOf = (...texts: string[]) => {
+    const drawn = JSON.stringify(view.tree())
+    return texts.map((t) => drawn.indexOf(t))
+  }
+  assert.equal(
+    view.find({ testId: 'older-messages' })?.props.title,
+    '更早的 1 条消息',
+    'Older history must be folded into a collapsed section'
+  )
+  assert.equal(view.find({ testId: 'older-messages' })?.props.open, false, 'Folded by default on open')
+  {
+    const [folder, question, answer] = orderOf('更早的 1 条消息', '第二页最新问题', '第二页最新回答')
+    assert.ok(folder >= 0 && question >= 0 && answer >= 0)
+    assert.ok(folder < question && question < answer, 'Folded history above, latest turn in time order')
+  }
+  await view.toggle({ testId: 'older-messages' })
   assert.ok(view.find({ text: /加载更早历史消息（还有 1 条）/ }))
   assert.ok(view.find({ text: /英文推理中，完成后自动回译/ }))
   assert.ok(view.find({ text: /系统加密密钥环不可用/ }))
@@ -385,7 +404,15 @@ test('pages earlier messages on oversized history, surfaces polling errors, and 
   await view.press({ text: /加载更早历史消息/ })
   assert.ok(view.find({ text: /最早期第一条历史记录/ }))
   assert.ok(view.find({ text: /第二页最新回答/ }))
-
+  {
+    const [earliest, latest] = orderOf('最早期第一条历史记录', '第二页最新回答')
+    assert.ok(earliest >= 0 && earliest < latest, 'Loaded older history stays above newer messages')
+  }
+  assert.equal(
+    view.find({ testId: 'older-messages' })?.props.title,
+    '更早的 1 条消息',
+    'Count reflects loaded history once nothing is left to page'
+  )
   // Worker posts terminal polling error + empty activeSessionIds -> spinner clears & error banner shows
   await view.post('bilingual.stateUpdated', {
     activeSessionIds: [],
