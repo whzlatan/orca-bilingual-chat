@@ -43,6 +43,7 @@ orca plugin install whzlatan/orca-bilingual-chat@v0.1.1 --approve <fingerprint> 
    - **通用百炼 API Key**：保持默认 Base URL `https://dashscope.aliyuncs.com/compatible-mode/v1`，粘贴 `sk-...` 密钥并点击 **保存设置**，可点击 **测试翻译 API** 验证连通性。
    - **百炼业务空间专属端点 / CSV 显式导入**：填写专属 OpenAI 兼容 `Base URL` 并保存密钥；或填写本地 CSV 文件路径后**显式点击“从 CSV 导入密钥”**（默认路径为空，插件启动时绝不会自动扫描或读取本地磁盘 CSV 文件）。
    - **清除密钥**：随时点击 **清除已存密钥** 从 `orca.secrets` 及内存中移除凭据。
+   - **本地翻译（腾讯 Hy-MT3，无需密钥、文本不出本机）**：用 [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) 的 `llama-server` 加载 [`tencent/Hy-MT3-1.8B-GGUF`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF)，参考 `scripts/hy-mt3/start-hy-mt3.cmd` 在 `http://127.0.0.1:8090/v1` 启动（`start-hy-mt3-hidden.vbs` 可无窗口运行，放入 `shell:startup` 即开机自启）；然后在“翻译模型”中选择 **hy-mt3（本地）**，Base URL 会自动切换。Base URL 为 `localhost` / `127.x` 时插件不要求 API Key；切回 qwen-mt 模型时 Base URL 自动恢复为百炼地址。
 3. **日常对话**：在 **对话** 标签页选择“新建纯英文原生 Chat 会话”或切换已有标签页，输入母语后按 `Ctrl+Enter` 发送；各会话未发送草稿彼此独立，发送挂起期间切换会话不会抢夺当前焦点。
 
 ### 数据处理与隐私说明

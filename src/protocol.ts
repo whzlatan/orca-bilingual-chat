@@ -145,6 +145,8 @@ export type TranslatorConfigView = {
   defaultAgent: string
   csvKeyPath: string
   translateOrchestrationHook: boolean
+  /** False when baseUrl is a local server (localhost/127.x), which needs no API key. */
+  apiKeyRequired?: boolean
   hasApiKey: boolean
   maskedApiKey: string
   keySource: 'keyring' | 'memory' | 'csv' | 'none'

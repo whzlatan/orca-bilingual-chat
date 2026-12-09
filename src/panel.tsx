@@ -45,6 +45,11 @@ import {
   type TranslatorConfigView
 } from './protocol'
 
+// Mirrors LOCAL_HY_MT_* in translator.ts, which the panel can't import (it pulls in node:https).
+const LOCAL_HY_MT_BASE_URL = 'http://127.0.0.1:8090/v1'
+const LOCAL_HY_MT_MODEL = 'hy-mt3'
+const CLOUD_QWEN_MT_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+
 const activeTab = atom('activeTab', 'chat', { persist: 'plugin' })
 const selectedSessionId = atom<string>('new')
 const autoFollowTabAtom = atom('autoFollowTab', true, { persist: 'plugin' })
@@ -1407,7 +1412,7 @@ function renderChatTab() {
 
   return (
     <Stack gap="sm">
-      {cfg && !cfg.hasApiKey ? (
+      {cfg && !cfg.hasApiKey && cfg.apiKeyRequired !== false ? (
         <Callout tone="warning" icon="warning" title="尚未加载翻译 API Key">
           <Text size="xs">
             请切换到上方“翻译设置”标签页粘贴 API Key 或填写 CSV 路径后点击“从 CSV 导入密钥”。在配置完成前，所有发送都会被拦截，确保源语言绝不发给模型。
@@ -1884,10 +1889,16 @@ function renderSettingsTab() {
                 ? cfg.keySource === 'memory'
                   ? 'warning'
                   : 'success'
-                : 'danger'
+                : cfg.apiKeyRequired === false
+                  ? 'success'
+                  : 'danger'
             }
           >
-            {cfg.hasApiKey ? `已就绪 (${keySourceLabel})` : '未配置'}
+            {cfg.hasApiKey
+              ? `已就绪 (${keySourceLabel})`
+              : cfg.apiKeyRequired === false
+                ? '本地服务，无需密钥'
+                : '未配置'}
           </Badge>
         </Row>
         {cfg.hasApiKey ? (
@@ -1918,14 +1929,26 @@ function renderSettingsTab() {
       ) : null}
 
       <Select
-        label="Qwen-MT 翻译模型"
+        label="翻译模型"
         value={cfg.model}
         options={[
           { value: 'qwen-mt-flash', label: 'qwen-mt-flash（推荐：快速高质量）' },
           { value: 'qwen-mt-plus', label: 'qwen-mt-plus（最高专业技术质量）' },
-          { value: 'qwen-mt-lite', label: 'qwen-mt-lite（极速低延迟）' }
+          { value: 'qwen-mt-lite', label: 'qwen-mt-lite（极速低延迟）' },
+          { value: LOCAL_HY_MT_MODEL, label: 'hy-mt3（本地 Hy-MT3，无需密钥）' }
         ]}
-        onChange={(val) => handleQuickConfigPatch({ model: val })}
+        onChange={(val) => {
+          // Switching between the cloud and the local model also moves the Base URL with it.
+          const toLocal = val === LOCAL_HY_MT_MODEL
+          const baseUrl =
+            toLocal && cfg.baseUrl !== LOCAL_HY_MT_BASE_URL
+              ? LOCAL_HY_MT_BASE_URL
+              : !toLocal && cfg.baseUrl === LOCAL_HY_MT_BASE_URL
+                ? CLOUD_QWEN_MT_BASE_URL
+                : undefined
+          if (baseUrl) set(baseUrlInputAtom, baseUrl)
+          void handleQuickConfigPatch({ model: val, baseUrl })
+        }}
       />
 
       <Select
@@ -1959,7 +1982,7 @@ function renderSettingsTab() {
       />
 
       <Input
-        label="百炼 OpenAI 兼容接口地址 (Base URL)"
+        label="OpenAI 兼容接口地址 (Base URL)"
         value={baseUrlDraft}
         placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
         onChange={(val) => set(baseUrlInputAtom, val)}

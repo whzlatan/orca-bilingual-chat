@@ -16,6 +16,10 @@ import {
   takeMaxJsonUtf8Prefix
 } from './worker'
 import {
+  buildTranslationPrompt,
+  isLocalEndpoint,
+  LOCAL_HY_MT_BASE_URL,
+  LOCAL_HY_MT_MODEL,
   parseBailianCsv,
   protectCodeBlocks,
   restoreCodeBlocks,
@@ -130,6 +134,65 @@ test('preserves fenced code blocks byte-for-byte across Qwen-MT translation', as
   assert.ok(translated.includes('Please modify the following function:'))
   assert.ok(translated.includes('const greeting = "你好世界"'))
   assert.equal(restoreCodeBlocks('[[CODE_BLOCK_0]]', blocks), blocks[0])
+})
+
+test('drives a local Hy-MT model with the model-card prompt and no API key', async () => {
+  assert.ok(isLocalEndpoint(LOCAL_HY_MT_BASE_URL))
+  assert.ok(isLocalEndpoint('http://localhost:8080/v1'))
+  assert.ok(isLocalEndpoint('http://[::1]:8090/v1'))
+  assert.ok(!isLocalEndpoint(DEFAULT_BASE_URL))
+  assert.ok(!isLocalEndpoint('not a url'))
+
+  assert.equal(
+    buildTranslationPrompt('你好', 'Chinese', 'English'),
+    '将以下文本翻译为英语，注意**只需要输出翻译后的结果，不要额外解释**：\n\n你好'
+  )
+  assert.match(buildTranslationPrompt('Hi', 'English', 'Chinese'), /^将以下文本翻译为中文/)
+  assert.match(buildTranslationPrompt('含中文', 'auto', 'English'), /^将以下文本翻译为英语/)
+  assert.match(buildTranslationPrompt('Bonjour', 'French', 'German'), /^Translate the following text into German\./)
+
+  const input = '第一段。\n\n```ts\nconst a = 1\n```\n\n第二段。'
+  const seen: { headers: Record<string, string>; body: Record<string, unknown> }[] = []
+  const translated = await translateMarkdown(
+    input,
+    {
+      baseUrl: LOCAL_HY_MT_BASE_URL,
+      apiKey: '',
+      model: LOCAL_HY_MT_MODEL,
+      sourceLang: 'Chinese',
+      targetLang: 'English'
+    },
+    async (url, headers, body) => {
+      assert.equal(url, `${LOCAL_HY_MT_BASE_URL}/chat/completions`)
+      const parsed = JSON.parse(body)
+      seen.push({ headers, body: parsed })
+      // Prompted models answer without the surrounding blank lines.
+      return {
+        status: 200,
+        text: JSON.stringify({
+          choices: [{ message: { content: '\nFirst paragraph.\n\n[[CODE_BLOCK_0]]\n\nSecond paragraph.\n' } }]
+        })
+      }
+    }
+  )
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].headers.Authorization, undefined)
+  assert.equal(seen[0].body.translation_options, undefined)
+  assert.equal(seen[0].body.model, 'hy-mt3')
+  assert.equal(seen[0].body.top_k, 20)
+  const messages = seen[0].body.messages as { role: string; content: string }[]
+  assert.match(messages[0].content, /^将以下文本翻译为英语/)
+  assert.ok(messages[0].content.endsWith('第二段。'))
+  assert.equal(translated, 'First paragraph.\n\n```ts\nconst a = 1\n```\n\nSecond paragraph.')
+
+  // Cloud endpoints still require a key.
+  await assert.rejects(() =>
+    translateMarkdown(
+      '你好',
+      { baseUrl: DEFAULT_BASE_URL, apiKey: '', model: 'qwen-mt-flash', sourceLang: 'Chinese', targetLang: 'English' },
+      async () => ({ status: 200, text: '{}' })
+    )
+  )
 })
 
 test('parses Aliyun Bailian CSV credentials and redacts sensitive secrets from errors', async () => {

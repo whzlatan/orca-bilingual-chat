@@ -23,6 +23,7 @@ import {
 import {
   containsNonAsciiLanguage,
   defaultHttpPostJson,
+  isLocalEndpoint,
   parseBailianCsv,
   sanitizeSensitiveText,
   translateMarkdown,
@@ -937,6 +938,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
   async function getEffectiveConfig(): Promise<{
     view: TranslatorConfigView
     apiKey: string
+    /** A key is configured, or the endpoint is a local server that needs none. */
+    canTranslate: boolean
   }> {
     const [raw, creds] = await Promise.all([orca.settings.get(), resolveCredentials()])
 
@@ -951,8 +954,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
     const translateOrchestrationHook =
       typeof raw.translateOrchestrationHook === 'boolean' ? raw.translateOrchestrationHook : true
 
+    const apiKeyRequired = !isLocalEndpoint(baseUrl)
+
     return {
       apiKey: creds.apiKey,
+      canTranslate: Boolean(creds.apiKey) || !apiKeyRequired,
       view: {
         baseUrl,
         model,
@@ -960,6 +966,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
         defaultAgent,
         csvKeyPath,
         translateOrchestrationHook,
+        apiKeyRequired,
         hasApiKey: Boolean(creds.apiKey),
         maskedApiKey: maskKey(creds.apiKey),
         keySource: creds.keySource,
@@ -1653,7 +1660,7 @@ function findWindowOverlapWithWorkingTail(
         return { syncedCount: 0, sessionState, conversation: null }
       }
       const skipApi =
-        !cfg.apiKey || isAlreadyChineseText(candidate.text, cfg.view.sourceLang)
+        !cfg.canTranslate || isAlreadyChineseText(candidate.text, cfg.view.sourceLang)
       const translatedReply = skipApi
         ? candidate.text
         : await translateMarkdown(
@@ -2126,7 +2133,7 @@ function findWindowOverlapWithWorkingTail(
     if (!cfg.view.translateOrchestrationHook) {
       return
     }
-    if (!cfg.apiKey) {
+    if (!cfg.canTranslate) {
       const reason =
         '双语助手已拦截含源语言的跨 Agent 提示词：尚未配置 Qwen-MT API Key（请在双语面板“翻译设置”中配置密钥或关闭跨 Agent 拦截）。'
       orca.log(`[bilingual] agent.prompt.before denied: missing API key`)

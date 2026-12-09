@@ -25,6 +25,61 @@ const keepAliveHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 8 })
 const CODING_DOMAIN_PROMPT =
   'Software engineering, programming, source code architecture, CLI commands, and AI coding agent collaboration. Preserve Markdown formatting, inline code identifiers, file paths, CLI flags, placeholder tokens, and technical terminology accurately.'
 
+/** Default endpoint of the local llama-server running Tencent Hy-MT3 (see scripts/hy-mt3/). */
+export const LOCAL_HY_MT_BASE_URL = 'http://127.0.0.1:8090/v1'
+export const LOCAL_HY_MT_MODEL = 'hy-mt3'
+
+/** True for loopback endpoints (a local translation server), which need no API key. */
+export function isLocalEndpoint(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    return host === 'localhost' || host === '::1' || host === '0.0.0.0' || /^127\./.test(host)
+  } catch {
+    return false
+  }
+}
+
+/** Qwen-MT models take `translation_options`; any other model is driven by a plain translation prompt. */
+export function isQwenMtModel(model: string): boolean {
+  return /^qwen-mt/i.test(model.trim())
+}
+
+const ZH_LANGUAGE_NAMES: Record<string, string> = {
+  chinese: '中文',
+  'simplified chinese': '简体中文',
+  'traditional chinese': '繁体中文',
+  english: '英语',
+  japanese: '日语',
+  korean: '韩语',
+  french: '法语',
+  german: '德语',
+  spanish: '西班牙语',
+  russian: '俄语',
+  portuguese: '葡萄牙语',
+  italian: '意大利语',
+  arabic: '阿拉伯语',
+  vietnamese: '越南语',
+  thai: '泰语'
+}
+
+function isChineseLanguage(lang: string): boolean {
+  return /chinese|^zh/i.test(lang.trim())
+}
+
+/**
+ * Builds the Hy-MT translation prompt from Tencent's model card: the Chinese template (with Chinese
+ * language names) whenever Chinese is the source or target language, the English template otherwise.
+ */
+export function buildTranslationPrompt(text: string, sourceLang: string, targetLang: string): string {
+  const sourceIsChinese =
+    sourceLang === 'auto' ? /\p{Script=Han}/u.test(text) : isChineseLanguage(sourceLang)
+  if (sourceIsChinese || isChineseLanguage(targetLang)) {
+    const target = ZH_LANGUAGE_NAMES[targetLang.trim().toLowerCase()] ?? targetLang
+    return `将以下文本翻译为${target}，注意**只需要输出翻译后的结果，不要额外解释**：\n\n${text}`
+  }
+  return `Translate the following text into ${targetLang}. Note that you should **only output the translated result without any additional explanation**:\n\n${text}`
+}
+
 /** Redacts API keys, Bearer tokens, URL credentials, and secret key-value pairs from logs and error messages. */
 export function sanitizeSensitiveText(raw: unknown, maxLen = 200): string {
   const str = raw instanceof Error ? raw.message : String(raw ?? '')
@@ -207,19 +262,46 @@ async function callSingleChunk(
   }
 
   const endpoint = `${options.baseUrl.replace(/\/+$/, '')}/chat/completions`
-  const requestBody = JSON.stringify({
-    model: options.model || 'qwen-mt-flash',
-    messages: [{ role: 'user', content: chunk }],
-    translation_options: {
-      source_lang: options.sourceLang || 'auto',
-      target_lang: options.targetLang,
-      domains: CODING_DOMAIN_PROMPT
-    }
-  })
+  const model = options.model || 'qwen-mt-flash'
+  const qwenMt = isQwenMtModel(model)
+  const requestBody = JSON.stringify(
+    qwenMt
+      ? {
+          model,
+          messages: [{ role: 'user', content: chunk }],
+          translation_options: {
+            source_lang: options.sourceLang || 'auto',
+            target_lang: options.targetLang,
+            domains: CODING_DOMAIN_PROMPT
+          }
+        }
+      : {
+          model,
+          messages: [
+            {
+              role: 'user',
+              content: buildTranslationPrompt(
+                trimmed,
+                options.sourceLang || 'auto',
+                options.targetLang
+              )
+            }
+          ],
+          // Sampling recommended by the Hy-MT3 model card (llama-server and vLLM spellings).
+          temperature: 0.7,
+          top_p: 0.6,
+          top_k: 20,
+          repeat_penalty: 1.05,
+          repetition_penalty: 1.05,
+          max_tokens: 4096,
+          stream: false
+        }
+  )
 
+  const apiKey = options.apiKey.trim()
   const res = await postFn(
     endpoint,
-    { Authorization: `Bearer ${options.apiKey}` },
+    apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
     requestBody,
     options.timeoutMs ?? 25000
   )
@@ -245,7 +327,12 @@ async function callSingleChunk(
       : 'Qwen-MT returned empty translation content'
     throw new Error(upstreamMsg)
   }
-  return content
+  if (qwenMt) return content
+  // Prompted models trim their answer; keep the chunk's surrounding paragraph breaks so joined
+  // chunks don't run together.
+  const lead = /^\s*/.exec(chunk)?.[0] ?? ''
+  const trail = /\s*$/.exec(chunk)?.[0] ?? ''
+  return `${lead}${content.trim()}${trail}`
 }
 
 /** Translates arbitrary Markdown text while keeping fenced code blocks intact. */
@@ -254,7 +341,7 @@ export async function translateMarkdown(
   options: QwenMtOptions,
   postFn: HttpPostJsonFn = defaultHttpPostJson
 ): Promise<string> {
-  if (!options.apiKey || !options.apiKey.trim()) {
+  if ((!options.apiKey || !options.apiKey.trim()) && !isLocalEndpoint(options.baseUrl)) {
     throw new Error('未配置 Qwen-MT API Key，请在插件“翻译设置”中配置或显式导入 CSV 密钥。')
   }
   const raw = text.trim()
