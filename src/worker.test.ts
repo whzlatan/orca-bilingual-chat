@@ -2883,3 +2883,52 @@ test('a hung agent read never blocks event handlers, panel requests, or stacks u
 
   await worker.deactivate()
 })
+
+test('switches to the local model by Base URL alone, without saving a model the manifest enum rejects', async () => {
+  const manifest = fs.readFileSync(path.resolve('orca-plugin.json'), 'utf8')
+  const host = mockHost({ settings: { model: 'qwen-mt-plus' } })
+  const sent: { url: string; model: string; hasAuth: boolean }[] = []
+  let cleanup: (() => void) | null = null
+  const worker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        cleanup = createWorkerRuntime(orca, {
+          cli: makeFakeCli(),
+          httpPostJson: async (url, headers, body) => {
+            const parsed = JSON.parse(body)
+            sent.push({ url, model: parsed.model, hasAuth: 'Authorization' in headers })
+            return { status: 200, text: JSON.stringify({ choices: [{ message: { content: 'ok' } }] }) }
+          },
+          pollIntervalMs: 60000
+        })
+      },
+      deactivate() {
+        if (cleanup) cleanup()
+      }
+    },
+    { host }
+  )
+
+  // What the panel sends when the user picks the local model.
+  const local = await worker.request('bilingual.saveConfig', {
+    model: LOCAL_HY_MT_MODEL,
+    baseUrl: LOCAL_HY_MT_BASE_URL
+  })
+  assert.equal(local.config.model, LOCAL_HY_MT_MODEL)
+  assert.equal(local.config.baseUrl, LOCAL_HY_MT_BASE_URL)
+  assert.equal(local.config.apiKeyRequired, false)
+  const saved = JSON.stringify(host.callsOf('settings.set'))
+  assert.ok(manifest.includes('qwen-mt-plus') && !saved.includes(`"${LOCAL_HY_MT_MODEL}"`))
+
+  await worker.request('bilingual.testApi')
+  assert.deepEqual(sent, [
+    { url: `${LOCAL_HY_MT_BASE_URL}/chat/completions`, model: LOCAL_HY_MT_MODEL, hasAuth: false }
+  ])
+
+  // Back to the cloud: the chosen cloud model applies again.
+  const cloud = await worker.request('bilingual.saveConfig', { model: 'qwen-mt-flash', baseUrl: DEFAULT_BASE_URL })
+  assert.equal(cloud.config.model, 'qwen-mt-flash')
+  assert.equal(cloud.config.apiKeyRequired, true)
+
+  await worker.deactivate()
+})

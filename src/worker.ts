@@ -24,6 +24,8 @@ import {
   containsNonAsciiLanguage,
   defaultHttpPostJson,
   isLocalEndpoint,
+  isQwenMtModel,
+  LOCAL_HY_MT_MODEL,
   parseBailianCsv,
   sanitizeSensitiveText,
   translateMarkdown,
@@ -945,7 +947,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: WorkerDeps = {}) 
 
     const baseUrl =
       (typeof raw.baseUrl === 'string' && raw.baseUrl.trim()) || DEFAULT_BASE_URL
-    const model = (typeof raw.model === 'string' && raw.model.trim()) || 'qwen-mt-flash'
+    const savedModel = (typeof raw.model === 'string' && raw.model.trim()) || 'qwen-mt-flash'
+    // The manifest's `model` enum lists cloud models only (changing it needs a new plugin approval), so
+    // the local model is never saved: a local Base URL selects it instead of any saved Qwen-MT model.
+    const model =
+      isLocalEndpoint(baseUrl) && isQwenMtModel(savedModel) ? LOCAL_HY_MT_MODEL : savedModel
     const sourceLang = (typeof raw.sourceLang === 'string' && raw.sourceLang.trim()) || 'Chinese'
     const defaultAgent =
       (typeof raw.defaultAgent === 'string' && raw.defaultAgent.trim()) || 'claude'
@@ -2670,8 +2676,9 @@ function findWindowOverlapWithWorkingTail(
     if (typeof input.baseUrl === 'string' && input.baseUrl.trim()) {
       await orca.settings.set('baseUrl', input.baseUrl.trim())
     }
-    if (typeof input.model === 'string' && input.model.trim()) {
-      await orca.settings.set('model', input.model.trim())
+    const inputModel = typeof input.model === 'string' ? input.model.trim() : ''
+    if (inputModel && inputModel !== LOCAL_HY_MT_MODEL) {
+      await orca.settings.set('model', inputModel)
     }
     if (typeof input.sourceLang === 'string' && input.sourceLang.trim()) {
       await orca.settings.set('sourceLang', input.sourceLang.trim())
