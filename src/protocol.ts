@@ -1,4 +1,4 @@
-// Shared typed contract between src/panel.tsx and src/worker.ts.
+// Shared typed contract between the HTML panel (src/html/) and src/worker.ts.
 
 /**
  * Recursively omits object properties whose value is `undefined` so every object passed to

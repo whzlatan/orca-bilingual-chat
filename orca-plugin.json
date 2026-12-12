@@ -11,7 +11,7 @@
   "repository": "https://github.com/whzlatan/orca-bilingual-chat",
   "homepage": "https://github.com/whzlatan/orca-bilingual-chat#readme",
   "engines": {
-    "orca": ">=1.4.259"
+    "orca": ">=1.4.291"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -22,8 +22,9 @@
         "id": "bilingual-chat",
         "title": "双语对话 (Bilingual Chat)",
         "icon": "globe",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/html/main.ts",
+        "ui": "html",
+        "whenHidden": "keep"
       }
     ],
     "commands": [
